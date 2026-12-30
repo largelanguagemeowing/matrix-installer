@@ -15,7 +15,7 @@ REPO_DIR = TEMPLATES.parent
 
 # Single source of truth for every image in the stack (also used by the scanner).
 IMAGES = {
-    "tuwunel_image": "ghcr.io/matrix-construct/tuwunel:v2.1.0",  # pinned: read the release notes before raising it
+    "tuwunel_image": "ghcr.io/matrix-construct/tuwunel:v2.1.1",  # pinned: read the release notes before raising it
     "dns_image": "docker.io/coredns/coredns:latest",
     "caddy_image": "docker.io/library/caddy:2-alpine",
     "livekit_image": "docker.io/livekit/livekit-server:latest",

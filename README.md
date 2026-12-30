@@ -74,7 +74,7 @@ Backups are in `~/.local/share/matrix-stack/backups/`. **Copy them to another ma
 
 ## Under the hood
 
-Rootless Podman Quadlets for [Tuwunel](https://github.com/matrix-construct/tuwunel) 2.1.0 (homeserver), LiveKit with TURN and
+Rootless Podman Quadlets for [Tuwunel](https://github.com/matrix-construct/tuwunel) 2.1.1 (homeserver), LiveKit with TURN and
 lk-jwt-service (calls), the Pinniped web client, Caddy, optionally CoreDNS (nameserver) and `migrate/` (the Discord import, Rust
 with SQLite). It needs podman >= 5.2, just, and python3 >= 3.11.
 
