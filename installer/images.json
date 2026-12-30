@@ -1,0 +1,10 @@
+{
+  "tuwunel_image": {"tag": "ghcr.io/matrix-construct/tuwunel:v2.1.1", "digest": ""},
+  "caddy_image": {"tag": "docker.io/library/caddy:2-alpine", "digest": ""},
+  "livekit_image": {"tag": "docker.io/livekit/livekit-server:latest", "digest": ""},
+  "jwt_image": {"tag": "ghcr.io/element-hq/lk-jwt-service:latest", "digest": ""},
+  "pinniped_image": {"tag": "ghcr.io/largelanguagemeowing/pinniped:latest", "digest": ""},
+  "dns_image": {"tag": "docker.io/coredns/coredns:latest", "digest": ""},
+  "trivy_image": {"tag": "ghcr.io/aquasecurity/trivy:latest", "digest": ""},
+  "restic_image": {"tag": "docker.io/restic/restic:latest", "digest": ""}
+}

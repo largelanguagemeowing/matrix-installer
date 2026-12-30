@@ -6,7 +6,6 @@ After=matrix-egress.service matrix-caddy.socket
 [Container]
 ContainerName=matrix-caddy
 Image=${caddy_image}
-AutoUpdate=registry
 # LiveKit posts participant webhooks to https://${matrix_host}/livekit/jwt/sfu_webhook; resolve it here.
 LogDriver=journald
 Network=matrix.network:alias=${matrix_host}

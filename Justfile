@@ -12,9 +12,10 @@ default:
 # One command: wizard (all questions up front) -> start -> create your account -> verify -> first scan.
 install *args: (setup args) _prepare _start-core provision _start-rest
     just backup
+    python3 -m installer.update --check || true
     just check --wait 300 || echo 'Some checks failed (see above). New DNS records can take a while; try again later with: just check'
     just scan --force || echo 'The first security scan did not finish; it runs again by itself every day.'
-    @echo && python3 -m installer.info discord
+    @echo && python3 -m installer.info dashboard
 
 # Ask about your domain, check DNS/ports, write config. Flags pass through (see --help).
 setup *args:
@@ -24,7 +25,7 @@ setup *args:
 discord:
     python3 -m installer.discord
     just up
-    @echo && python3 -m installer.info discord
+    @echo && python3 -m installer.info dashboard
 
 # What to enter at your domain's registrar.
 dns:
@@ -50,7 +51,7 @@ _start-core:
     systemctl --user restart matrix-tuwunel
 
 _start-rest:
-    @echo 'Starting the rest. The first time this takes several minutes, because the Discord import gets compiled.'
+    @echo 'Starting the rest. The first time this takes several minutes, because the dashboard gets compiled.'
     systemctl --user restart {{edge}}
     # Waits for its HTTPS certificate, which can take as long as your DNS does; it keeps trying by itself.
     systemctl --user restart --no-block matrix-livekit
@@ -99,9 +100,22 @@ restore *args:
 health:
     python3 -m installer.notify --health --print
 
-# Pull new images and restart the services whose image changed. (Tuwunel stays on the version in installer/render.py.)
+# Install the newest release: downloads first, backs up, and goes back by itself if the new version doesn't work.
 update:
-    podman auto-update
+    python3 -m installer.update
+
+# Keep encrypted copies of the backups on another machine.
+offsite:
+    python3 -m installer.offsite setup
+    just backup
+
+# Show the recovery sheet again: what you need to bring everything back on a new server.
+recovery-sheet:
+    @python3 -m installer.offsite sheet
+
+# On a new server: fetch the newest off-site copy and become the old server again.
+recover: && _start-rest
+    python3 -m installer.offsite recover
 
 # Prove containment: a stack container must be refused the LAN, the host and the metadata address.
 egress-test:
@@ -113,9 +127,20 @@ egress-test:
 
 test:
     python3 -m unittest discover -s tests -v
-    cd migrate && cargo test
+    cd dashboard && cargo test
+
+# For the project's maintainer: freeze the image versions, test, tag and publish. `just release v1.2.0 "What changed"`
+release version notes:
+    @[[ "{{version}}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Versions look like v1.2.0'; exit 1; }
+    @[ "$(git branch --show-current)" = main ] && [ -z "$(git status --porcelain)" ] || { echo 'Commit everything on main first'; exit 1; }
+    python3 -m installer.images
+    just test
+    git commit -am "Release {{version}}" --allow-empty
+    git tag -a "{{version}}" -m "{{version}}"
+    git push --atomic origin main "{{version}}"
+    gh release create "{{version}}" --title "{{version}}" --notes {{quote(notes)}}
 
 # Import a fake Discord server into a real Tuwunel: `just e2e /path/to/tuwunel`.
 e2e tuwunel:
-    cd migrate && cargo build
+    cd dashboard && cargo build
     TUWUNEL={{tuwunel}} python3 -m tests.e2e.run

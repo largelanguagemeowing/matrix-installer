@@ -15,7 +15,7 @@ from installer.notify import backup_problem, parse_inspect, format_health
 from installer.publicip import sync
 from installer.render import livekit_ip_config
 from installer.waitcert import cert_dir
-from installer.notify import Finding, fingerprint, format_report, parse_pending, parse_trivy, plan_message
+from installer.notify import Finding, fingerprint, format_report, parse_trivy, plan_message
 from installer import discord, services
 from installer.dns import instructions
 from installer.provision import read_password_file
@@ -61,7 +61,7 @@ class RenderTest(unittest.TestCase):
         render_all(make_stack(), self.paths)
         caddy = (self.paths.conf_dir / "Caddyfile").read_text()
         self.assertIn("handle /_matrix/* {", caddy)
-        self.assertNotIn("reverse_proxy matrix-migrate", caddy)
+        self.assertIn("handle /admin/* {", caddy)
         self.assertIn("https://matrix.example.com/livekit/jwt", caddy)
         self.assertIn('"m.server": "matrix.example.com:443"', caddy)
 
@@ -200,18 +200,34 @@ class OptionalPartsTest(unittest.TestCase):
             for on in (False, True, False):
                 over = {**DISCORD, "own_dns": True} if on else {}
                 paths = self.render(d, **over)
-                for name in ("matrix-migrate.container", "matrix-migrate.build", "matrix-dns.container"):
-                    self.assertEqual((paths.quadlet_dir / name).exists(), on, name)
-                self.assertEqual("matrix-migrate" in services.services(make_stack(**over)), on)
-                self.assertEqual("discord-import" in (paths.conf_dir / "tuwunel.toml").read_text(), on)
-                self.assertEqual("/discord/*" in (paths.conf_dir / "Caddyfile").read_text(), on)
+                self.assertEqual((paths.quadlet_dir / "matrix-dns.container").exists(), on)
+                self.assertEqual("matrix-dns" in services.services(make_stack(**over)), on)
+                self.assertEqual("DISCORD_SERVER=1000" in (paths.conf_dir / "dashboard.env").read_text(), on)
+
+    def test_units_dropped_by_a_release_disappear_but_foreign_ones_stay(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = self.render(d)
+            old, foreign = paths.systemd_dir / "matrix-old.timer", paths.systemd_dir / "syncthing.service"
+            old.write_text(""), foreign.write_text("")
+            self.render(d)
+            self.assertEqual((old.exists(), foreign.exists()), (False, True))
+
+    def test_new_secrets_of_a_release_are_added_and_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = Paths(home=Path(d)); make_stack().save(paths)
+            data = json.loads(paths.stack_file.read_text())
+            del data["secrets"]["dashboard_password"]
+            paths.stack_file.write_text(json.dumps(data))
+            added = Stack.load(paths).secrets.dashboard_password
+            self.assertTrue(added)
+            self.assertEqual(Stack.load(paths).secrets.dashboard_password, added)
 
     def test_discord_is_never_a_way_to_log_in(self):
         with tempfile.TemporaryDirectory() as d:
             conf = tomllib.loads((self.render(d, **DISCORD).conf_dir / "tuwunel.toml").read_text())["global"]
             self.assertNotIn("identity_provider", conf)
             self.assertNotIn("enable", conf["registration"])
-            self.assertNotRegex("@alice:exampleXcom", conf["appservice"]["discord-import"]["users"][0]["regex"])
+            self.assertNotRegex("@alice:exampleXcom", conf["appservice"]["dashboard-bot"]["users"][0]["regex"])
 
     def test_zone_is_dual_stack_and_mirrored(self):
         with tempfile.TemporaryDirectory() as d:
@@ -294,7 +310,7 @@ class LoggingTest(unittest.TestCase):
             paths = Paths(home=Path(d))
             render_all(make_stack(), paths)
             units = sorted(paths.quadlet_dir.glob("*.container"))
-            self.assertEqual(len(units), 6)
+            self.assertEqual(len(units), 7)
             for unit in units:
                 self.assertIn("LogDriver=journald", unit.read_text(), unit.name)
 
@@ -387,12 +403,12 @@ class NotifyTest(unittest.TestCase):
     def test_all_clear_only_after_previous_problems(self):
         f = parse_trivy("img", TRIVY)
         self.assertIn("up to date", plan_message([], [], fingerprint(f, [])))
-        self.assertIn("just update", plan_message(f, ["img"], ""))
+        self.assertIn("press Update", plan_message(f, ["v1.2.0"], ""))
 
     def test_no_update_advice_when_no_newer_image_exists(self):
-        # found on a real host: fresh images still had fixable CVEs, and the DM said to run a no-op `just update`
+        # found on a real host: fresh images still had fixable CVEs, and the DM said to run a no-op update
         text = plan_message(parse_trivy("img", TRIVY), [], "")
-        self.assertNotIn("just update", text)
+        self.assertNotIn("press Update", text)
         self.assertIn("nothing to update", text)
 
     def test_failed_scans_are_never_reported_as_clean(self):
@@ -401,8 +417,6 @@ class NotifyTest(unittest.TestCase):
         from installer import notify
         with mock.patch.object(notify.subprocess, "run", return_value=sp.CompletedProcess([], 1, "", "boom")):
             with self.assertRaises(RuntimeError):
-                notify.pending_updates()
-            with self.assertRaises(RuntimeError):
                 notify.scan_image("img")
 
     def test_only_fixable_high_critical_are_kept(self):
@@ -410,10 +424,6 @@ class NotifyTest(unittest.TestCase):
 
     def test_clean_report_has_no_results_key(self):
         self.assertEqual(parse_trivy("img", {}), [])
-
-    def test_pending_parsed_from_auto_update(self):
-        out = "matrix-tuwunel.service\tghcr.io/x/tuwunel:latest\tpending\nmatrix-caddy.service\tcaddy\tfalse\n"
-        self.assertEqual(parse_pending(out), ["ghcr.io/x/tuwunel:latest"])
 
     def test_fingerprint_stable_and_empty_when_clean(self):
         f = parse_trivy("img", TRIVY)
@@ -424,7 +434,7 @@ class NotifyTest(unittest.TestCase):
     def test_report_mentions_update_command_and_truncates(self):
         many = [Finding("img", f"CVE-{i}", "p", "1", "2", "HIGH") for i in range(40)]
         text = format_report(many, ["img"])
-        self.assertIn("just update", text)
+        self.assertIn("press Update", text)
         self.assertIn("and 25 more", text)
 
 

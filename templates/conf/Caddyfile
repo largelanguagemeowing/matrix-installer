@@ -36,7 +36,12 @@ ${wellknown}
 	handle /_matrix/* {
 		reverse_proxy ${tuwunel_ip}:8008
 	}
-${dashboard_route}
+
+	# The admin's dashboard (password protected)
+	handle /admin/* {
+		reverse_proxy matrix-dashboard:8080
+	}
+
 
 	handle {
 		respond 404
@@ -50,7 +55,11 @@ ${chat_host} {
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
 	}
-${join_route}	handle {
+	# Where people create their account
+	handle /join/* {
+		reverse_proxy matrix-dashboard:8080
+	}
+	handle {
 		reverse_proxy matrix-pinniped:8080
 	}
 }

@@ -1,7 +1,8 @@
-//! Moves one Discord server to this Matrix homeserver, then keeps its roles working there.
+//! The admin's dashboard for this chat server.
 //!
-//! One process: the importer (import.rs), the page where members create their account (join.rs), the role
-//! translation (roles.rs), and here the admin's dashboard and the endpoint where the homeserver reports events.
+//! One process: the page where people create their account (join.rs), the Discord import (import.rs), the role
+//! translation (roles.rs), and here the dashboard and the endpoint where the homeserver reports events.
+//! Updates are done by the host (installer/update.py); the dashboard only asks for them.
 
 mod discord;
 mod import;
@@ -24,7 +25,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 /// Localpart of the application service's user; must match its registration.
-pub const BOT: &str = "discord-import";
+pub const BOT: &str = "dashboard-bot";
 
 #[derive(Default, Clone)]
 pub struct Channel {
@@ -37,10 +38,8 @@ pub struct Channel {
 
 #[derive(Default)]
 pub struct Status {
-    server: String,
     step: String,
     error: String,
-    members: usize,
     emojis: usize,
     copied: u64,
     left_out: u64,
@@ -52,6 +51,7 @@ pub struct App {
     store: store::Store,
     discord: discord::Discord,
     mx: matrix::Matrix,
+    /// 0 when no Discord server is being brought over
     guild: u64,
     /// The homeserver admin, who gets full rights in every room.
     admin: String,
@@ -65,7 +65,10 @@ pub struct App {
     client_id: String,
     client_secret: String,
     authorize_url: String,
-    redirect: String,
+    join_url: String,
+    /// Folder shared with the host
+    control: String,
+    offsite: bool,
     chat_url: String,
     tickets: Mutex<join::Tickets>,
     /// Held while an account is created or handed over, so two requests can't do it at once.
@@ -103,17 +106,35 @@ impl App {
         self.phase() != "running"
     }
 
+    /// Whether proving a Discord membership still gets people an account.
+    fn discord_open(&self) -> bool {
+        self.guild != 0 && self.store.get("discord_closed").is_ok_and(|v| v.is_none())
+    }
+
+    fn sync_soon(&self) {
+        *self.roles_changed.lock().unwrap() = true;
+        self.wake.notify_one();
+    }
+
     /// The only place that changes rooms, so an import and a role change never overlap.
     async fn work(self: Arc<Self>) {
-        let mut prepared = false;
+        let (mut registered, mut prepared) = (false, false);
+        if self.phase() == "done" {
+            self.step("Done");
+        }
         loop {
-            let result = if self.phase() == "running" {
+            let result = if !registered {
+                let password = import::random_hex();
+                let done = async { self.mx.register(BOT, &password?).await }.await;
+                registered = done.is_ok();
+                done.map(drop).context("the homeserver doesn't answer")
+            } else if self.phase() == "running" {
                 self.import().await
-            } else if !prepared {
+            } else if !prepared && self.phase() == "waiting" && self.discord_open() {
                 let done = self.prepare().await;
                 prepared = done.is_ok();
                 if prepared {
-                    self.step(if self.phase() == "done" { "Done" } else { "Ready. Members can create their accounts now." });
+                    self.step("Ready. Members can create their accounts now.");
                 }
                 done
             } else if std::mem::take(&mut *self.roles_changed.lock().unwrap()) {
@@ -130,7 +151,8 @@ impl App {
                 eprintln!("error: {error}");
             }
             self.status(|s| s.error = error);
-            if !failed && (self.phase() == "running" || *self.roles_changed.lock().unwrap()) {
+            let to_prepare = !prepared && self.phase() == "waiting" && self.discord_open();
+            if !failed && (to_prepare || self.phase() == "running" || *self.roles_changed.lock().unwrap()) {
                 continue;
             }
             let _ = tokio::time::timeout(Duration::from_secs(30), self.wake.notified()).await;
@@ -149,7 +171,7 @@ fn same(a: &str, b: &str) -> bool {
 async fn admin_only(State(app): Shared, req: Request, next: Next) -> Response {
     let sent = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
     if !same(sent, &format!("Basic {}", base64(&format!("admin:{}", app.password)))) {
-        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"Discord import\"")]).into_response();
+        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"Chat server\"")]).into_response();
     }
     if req.method() != "GET" && !req.headers().contains_key("x-dashboard") {
         return StatusCode::FORBIDDEN.into_response();
@@ -182,12 +204,18 @@ async fn status(State(app): Shared) -> Json<Value> {
     let joined: Vec<String> = app.store.keys("joined:").unwrap_or_default().iter()
         .filter_map(|id| app.store.get(&format!("name:{id}")).ok()?).collect();
     let (phase, mode) = (app.phase(), app.store.get("mode").ok().flatten());
+    let members = app.store.keys("member:").unwrap_or_default().len();
+    let update: Value = std::fs::read_to_string(format!("{}/status.json", app.control)).ok()
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+    let (invites, server) = (join::list_invites(&app), app.server());
     let s = app.status.lock().unwrap();
     let channels: Vec<_> = s.channels.iter().map(|c| json!({
         "name": c.name, "state": c.state, "messages": c.messages, "percent": c.percent, "reached": c.reached,
     })).collect();
     Json(json!({
-        "phase": phase, "mode": mode, "server": s.server, "step": s.step, "error": s.error, "members": s.members,
+        "phase": phase, "mode": mode, "server": server, "step": s.step, "error": s.error, "members": members,
+        "discord": app.guild != 0, "discord_open": app.discord_open(), "join_url": app.join_url, "invites": invites,
+        "update": update, "offsite": app.offsite,
         "joined": joined, "emojis": s.emojis, "copied": s.copied, "left_out": s.left_out,
         "channels": channels, "warnings": s.warnings,
     }))
@@ -197,6 +225,9 @@ async fn status(State(app): Shared) -> Json<Value> {
 /// "ghosts" copies their messages under the accounts they get when they join later, "skip" leaves those messages out,
 /// and "none" copies no history at all.
 async fn bridge(State(app): Shared, Json(body): Json<Value>) -> Result<StatusCode, Failure> {
+    if app.guild == 0 {
+        return Ok(StatusCode::BAD_REQUEST);
+    }
     if let Some(mode) = body["mode"].as_str() {
         if !["ghosts", "skip", "none"].contains(&mode) {
             return Ok(StatusCode::BAD_REQUEST);
@@ -215,6 +246,27 @@ async fn pause(State(app): Shared) -> Result<StatusCode, Failure> {
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Ask the host for something. It decides itself which release that is; see installer/update.py.
+async fn update(State(app): Shared, Json(body): Json<Value>) -> Result<StatusCode, Failure> {
+    let Some(word) = body["do"].as_str().filter(|w| ["check", "update"].contains(w)) else {
+        return Ok(StatusCode::BAD_REQUEST);
+    };
+    std::fs::write(format!("{}/request.new", app.control), word)?;
+    std::fs::rename(format!("{}/request.new", app.control), format!("{}/request", app.control))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Open or close the join page for people from Discord. Invite links work either way.
+async fn discord_join(State(app): Shared, Json(body): Json<Value>) -> Result<StatusCode, Failure> {
+    match body["open"].as_bool() {
+        Some(true) => app.store.remove("discord_closed")?,
+        Some(false) => app.store.set("discord_closed", "1")?,
+        None => return Ok(StatusCode::BAD_REQUEST),
+    }
+    app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_roles(State(app): Shared) -> Result<Json<Value>, Failure> {
     let Some(space) = app.store.get("space")? else { return Ok(Json(json!({"roles": [], "members": []}))) };
     let r = roles::Roles::from_state(&app.mx.state(&space).await?);
@@ -229,7 +281,7 @@ async fn list_roles(State(app): Shared) -> Result<Json<Value>, Failure> {
 
 /// Give a user exactly these roles. The homeserver reports the change back and `transactions` applies it.
 async fn set_roles(State(app): Shared, Json(body): Json<Value>) -> Result<StatusCode, Failure> {
-    let space = app.store.get("space")?.context("nothing has been imported yet")?;
+    let space = app.store.get("space")?.context("there are no roles yet")?;
     let (Some(user), true) = (body["user"].as_str().filter(|u| u.starts_with('@')), body["roles"].is_array()) else {
         return Ok(StatusCode::BAD_REQUEST);
     };
@@ -249,8 +301,7 @@ async fn transactions(State(app): Shared, Path(_): Path<String>, headers: Header
     let ours = |e: &Value| e["state_key"].is_string() && kinds.iter().any(|k| e["type"] == *k);
     // The importer applies its own changes, so ignore the echo of what it writes.
     if app.phase() != "running" && body["events"].as_array().is_some_and(|events| events.iter().any(ours)) {
-        *app.roles_changed.lock().unwrap() = true;
-        app.wake.notify_one();
+        app.sync_soon();
     }
     Json(json!({})).into_response()
 }
@@ -268,10 +319,13 @@ async fn main() -> Result<()> {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(300)).build()?;
     let server_name = env("SERVER_NAME")?;
     let app = Arc::new(App {
-        store: store::Store::open(&env_or("DATABASE", "/data/import.db"))?,
-        discord: discord::Discord::new(http.clone(), env_or("DISCORD_API", "https://discord.com/api/v10"), env("DISCORD_TOKEN")?),
+        store: store::Store::open(&env_or("DATABASE", "/data/dashboard.db"))?,
+        discord: discord::Discord::new(http.clone(), env_or("DISCORD_API", "https://discord.com/api/v10"), env_or("DISCORD_TOKEN", "")),
         mx: matrix::Matrix { http, base: env("HOMESERVER")?, token: env("AS_TOKEN")?, bot: format!("@{BOT}:{server_name}"), server_name },
-        guild: env("DISCORD_SERVER")?.parse().context("DISCORD_SERVER must be the server's numeric ID")?,
+        guild: match env_or("DISCORD_SERVER", "").as_str() {
+            "" => 0,
+            id => id.parse().context("DISCORD_SERVER must be the server's numeric ID")?,
+        },
         admin: env("ADMIN")?,
         cdn: env_or("DISCORD_CDN", "https://cdn.discordapp.com"),
         media: env_or("DISCORD_MEDIA", "https://media.discordapp.net"),
@@ -279,10 +333,12 @@ async fn main() -> Result<()> {
         password: env("DASHBOARD_PASSWORD")?,
         hs_token: env("HS_TOKEN")?,
         status: Mutex::default(),
-        client_id: env("DISCORD_CLIENT_ID")?,
-        client_secret: env("DISCORD_CLIENT_SECRET")?,
+        client_id: env_or("DISCORD_CLIENT_ID", ""),
+        client_secret: env_or("DISCORD_CLIENT_SECRET", ""),
         authorize_url: env_or("DISCORD_AUTHORIZE", "https://discord.com/oauth2/authorize"),
-        redirect: env("JOIN_REDIRECT")?,
+        join_url: env("JOIN_URL")?,
+        control: env_or("CONTROL", "/control"),
+        offsite: !env_or("OFFSITE", "").is_empty(),
         chat_url: env("CHAT_URL")?,
         tickets: Mutex::default(),
         joining: tokio::sync::Mutex::default(),
@@ -290,11 +346,15 @@ async fn main() -> Result<()> {
         roles_changed: Mutex::new(true), // catch up on changes made while we were not running
     });
     let dashboard = Router::new()
-        .route("/discord/", get(|| async { Html(include_str!("dashboard.html")) }))
-        .route("/discord/status", get(status))
-        .route("/discord/bridge", post(bridge))
-        .route("/discord/pause", post(pause))
-        .route("/discord/roles", get(list_roles).post(set_roles))
+        .route("/admin/", get(|| async { Html(include_str!("dashboard.html")) }))
+        .route("/admin/status", get(status))
+        .route("/admin/bridge", post(bridge))
+        .route("/admin/pause", post(pause))
+        .route("/admin/update", post(update))
+        .route("/admin/discord-join", post(discord_join))
+        .route("/admin/invites", post(join::create_invite))
+        .route("/admin/invites/revoke", post(join::revoke_invite))
+        .route("/admin/roles", get(list_roles).post(set_roles))
         .layer(middleware::from_fn_with_state(app.clone(), admin_only));
     let router = Router::new()
         .route("/_matrix/app/v1/transactions/{txn}", put(transactions))

@@ -1,7 +1,7 @@
 """Backup and verified restore.
 
 A backup is a directory holding a consistent copy of Tuwunel's database (taken while it runs; it includes
-the server's signing key), the uploaded media, the Discord import's progress, the stack config (which holds
+the server's signing key), the uploaded media, the dashboard's data, the stack config (which holds
 every secret) and a manifest with checksums. `verify` proves a backup is restorable by restoring it with a
 throwaway Tuwunel; it is what the daily timer runs after each backup.
 
@@ -20,6 +20,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import offsite
 from .config import Paths, Stack
 from .render import IMAGES, render_all
 from .services import services
@@ -27,8 +28,8 @@ from .services import services
 SERVER = "matrix-tuwunel"
 DATA_VOLUME = "matrix-tuwunel-data"
 BACKUP_VOLUME = "matrix-tuwunel-backup"
-IMPORT = "matrix-migrate"
-IMPORT_VOLUME = "matrix-migrate-data"
+DASHBOARD = "matrix-dashboard"
+DASHBOARD_VOLUME = "matrix-dashboard-data"
 KEEP_DEFAULT = 7
 
 
@@ -98,15 +99,14 @@ def _write_backup(paths: Paths, dest: Path, stamp: str) -> None:
     data = volume_path(DATA_VOLUME)
     # Media files are never modified once written, so copying them while the server runs is safe.
     run("podman", "unshare", "sh", "-c", 'mkdir -p "$1/media" && tar -cf "$2" -C "$1" media', "sh", data, str(dest / "media.tar"))
-    if Stack.load(paths).discord_server:
-        running = systemctl("is-active", "--quiet", IMPORT, check=False)
-        systemctl("stop", IMPORT, check=False)  # it resumes where it stopped
-        try:
-            run("podman", "volume", "create", "--ignore", IMPORT_VOLUME)
-            run("podman", "volume", "export", IMPORT_VOLUME, "--output", str(dest / "discord-import.tar"))
-        finally:
-            if running:
-                systemctl("start", "--no-block", IMPORT)
+    running = systemctl("is-active", "--quiet", DASHBOARD, check=False)
+    systemctl("stop", DASHBOARD, check=False)  # an import resumes where it stopped
+    try:
+        run("podman", "volume", "create", "--ignore", DASHBOARD_VOLUME)
+        run("podman", "volume", "export", DASHBOARD_VOLUME, "--output", str(dest / "dashboard.tar"))
+    finally:
+        if running:
+            systemctl("start", "--no-block", DASHBOARD)
     shutil.copy2(paths.stack_file, dest / "stack.json")
     manifest = {
         "created": stamp,
@@ -137,7 +137,7 @@ def latest(paths: Paths) -> Path:
 
 def check_files(backup_dir: Path) -> dict:
     manifest = json.loads((backup_dir / "MANIFEST.json").read_text())
-    for name in ("database.tar", "media.tar", "stack.json"):
+    for name in ("database.tar", "media.tar", "dashboard.tar", "stack.json"):
         if name not in manifest["files"]:
             raise BackupError(f"{backup_dir} has no {name}")
     for name, digest in manifest["files"].items():
@@ -197,8 +197,7 @@ def restore(paths: Paths, backup_dir: Path, restore_config: bool) -> None:
     restore_database(json.loads((backup_dir / "MANIFEST.json").read_text())["tuwunel"], stack.server_name,
                      DATA_VOLUME, BACKUP_VOLUME, "users clear-one-time-keys")
     run("podman", "unshare", "tar", "-xf", str(backup_dir / "media.tar"), "-C", volume_path(DATA_VOLUME))
-    if (backup_dir / "discord-import.tar").exists():
-        load_volume(IMPORT_VOLUME, backup_dir / "discord-import.tar")
+    load_volume(DASHBOARD_VOLUME, backup_dir / "dashboard.tar")
     systemctl("start", "--no-block", *services(stack))
 
 
@@ -225,6 +224,10 @@ def main(argv: list[str] | None = None) -> int:
             verify(dest)
             gone = prune(paths, args.keep)
             print(f"backup {dest} verified; pruned {len(gone)} old")
+            stack = Stack.load(paths)
+            if stack.offsite_repository:
+                offsite.push(paths, stack, dest)
+                print("encrypted copy stored off-site")
             return 0
         target = args.path or latest(paths)
         if args.cmd == "verify":
@@ -235,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             restore(paths, target, args.config)
             print("restored")
-    except BackupError as e:
+    except (BackupError, offsite.OffsiteError) as e:
         print(e, file=sys.stderr)
         return 1
     return 0

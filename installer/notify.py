@@ -1,4 +1,4 @@
-"""Scan running images with Trivy, check for pending image updates, DM the admin on Matrix.
+"""Scan running images with Trivy, look for a new release, DM the admin on Matrix.
 
 Runs from matrix-scan.timer. Only messages when the set of problems changes.
 """
@@ -56,16 +56,6 @@ def parse_trivy(image: str, report: dict) -> list[Finding]:
     ]
 
 
-def parse_pending(auto_update_output: str) -> list[str]:
-    """`podman auto-update --dry-run --format '{{.Unit}}\\t{{.Image}}\\t{{.Updated}}'` -> pending images."""
-    pending = []
-    for line in auto_update_output.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 3 and parts[2].strip() == "pending":
-            pending.append(parts[1].strip())
-    return pending
-
-
 def fingerprint(findings: list[Finding], pending: list[str]) -> str:
     items = sorted({f"{f.image}|{f.cve}" for f in findings} | {f"pending|{i}" for i in pending})
     return hashlib.sha256("\n".join(items).encode()).hexdigest() if items else ""
@@ -73,15 +63,11 @@ def fingerprint(findings: list[Finding], pending: list[str]) -> str:
 
 def format_report(findings: list[Finding], pending: list[str]) -> str:
     if pending:
-        lines = ["⚠️ Your Matrix stack needs an update. Run `just update` on the server.", ""]
+        lines = [f"⬆️ Version {pending[0]} of your chat server is out. Open the dashboard and press Update.", ""]
     else:
         # Trivy calls a CVE fixable once any package release fixes it; the image may not ship that yet.
-        lines = ["⚠️ The stack's images have known vulnerabilities, but no fixed images are published yet,",
+        lines = ["⚠️ The stack's images have known vulnerabilities, but no release with fixes is out yet,",
                  "so there is nothing to update. You'll get another message when an update is available.", ""]
-    if pending:
-        lines.append("Newer images available:")
-        lines += [f"  • {image}" for image in pending]
-        lines.append("")
     if findings:
         ordered = sorted(findings, key=lambda f: (SEVERITY_ORDER[f.severity], f.image, f.cve))
         lines.append(f"{len(findings)} fixable HIGH/CRITICAL vulnerabilities:")
@@ -131,7 +117,7 @@ def format_health(problems: list[str]) -> str:
     return "🔴 Stack problems:\n" + "\n".join(f"  • {p}" for p in problems)
 
 
-def health_problems(stack: Stack, paths: Paths) -> list[str]:
+def container_problems(stack: Stack) -> list[str]:
     problems = []
     for name in containers(stack):
         out = subprocess.run(
@@ -140,6 +126,11 @@ def health_problems(stack: Stack, paths: Paths) -> list[str]:
         )
         if problem := parse_inspect(name, out.stdout if out.returncode == 0 else "|"):
             problems.append(problem)
+    return problems
+
+
+def health_problems(stack: Stack, paths: Paths) -> list[str]:
+    problems = container_problems(stack)
     failed = subprocess.run(
         ["systemctl", "--user", "list-units", "--state=failed", "--no-legend", "--plain", "matrix-*"],
         capture_output=True, text=True,
@@ -204,14 +195,11 @@ def scan_image(image: str) -> list[Finding]:
     return parse_trivy(image, json.loads(proc.stdout))
 
 
-def pending_updates() -> list[str]:
-    proc = subprocess.run(
-        ["podman", "auto-update", "--dry-run", "--format", "{{.Unit}}\t{{.Image}}\t{{.Updated}}"],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"podman auto-update --dry-run failed: {proc.stderr.strip()}")
-    return parse_pending(proc.stdout)
+def pending_updates(paths: Paths) -> list[str]:
+    """The newer release, if the update check (installer/update.py) found one."""
+    from .update import read_status
+    available = read_status(paths).get("available")
+    return [available["version"]] if available else []
 
 
 # ---- Matrix bot -------------------------------------------------------------------------
@@ -295,11 +283,7 @@ def main(argv: list[str] | None = None) -> int:
             findings += scan_image(image)
         except RuntimeError as e:
             failures.append(str(e))
-    try:
-        pending = pending_updates()
-    except RuntimeError as e:
-        pending = []
-        failures.append(str(e))
+    pending = pending_updates(paths)
     if failures:
         print("scan incomplete, not reporting:\n" + "\n".join(failures), file=sys.stderr)
         return 1

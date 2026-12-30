@@ -1,0 +1,7 @@
+[Unit]
+Description=Look for a new release
+
+[Service]
+Type=oneshot
+WorkingDirectory=${repo_dir}
+ExecStart=/usr/bin/python3 -m installer.update --check

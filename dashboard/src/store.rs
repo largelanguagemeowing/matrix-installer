@@ -1,6 +1,6 @@
 //! Everything the importer must remember across restarts, as one key/value table.
 //!
-//! `room:<channel>` `event:<message>` `media:<url>` `user:<id>` (Matrix ID) `joined:<id>` `cursor:<channel>` `count:<channel>` ...
+//! `room:<channel>` `event:<message>` `media:<url>` `user:<id>` (Matrix ID) `joined:<id>` `invite:<code>` `cursor:<channel>` `count:<channel>` ...
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};

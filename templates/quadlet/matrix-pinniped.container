@@ -6,7 +6,6 @@ After=matrix-egress.service
 [Container]
 ContainerName=matrix-pinniped
 Image=${pinniped_image}
-AutoUpdate=registry
 LogDriver=journald
 Network=matrix.network
 Volume=${conf_dir}/pinniped-config.json:/app/config.json:ro,Z

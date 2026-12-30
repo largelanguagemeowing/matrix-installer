@@ -6,7 +6,7 @@ use crate::discord::{id, timestamp};
 use crate::matrix::enc;
 use crate::roles::{self, Roles};
 use crate::text::{self, Names, escape};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use regex::Regex;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -74,12 +74,10 @@ impl App {
                 bail!("Turn on the \"{name} Intent\" for your bot in Discord's developer portal, then retry");
             }
         }
-        self.mx.register(crate::BOT, &random_hex()?).await.context("the homeserver refused the application service")?;
         let guild = self.discord.get(&format!("/guilds/{}", self.guild)).await?;
-        self.status(|s| s.server = str_of(&guild, "name").to_owned());
+        self.store.set("server", str_of(&guild, "name"))?;
         self.step("Creating members' accounts");
         let members = self.discord.members(self.guild).await?;
-        self.status(|s| s.members = members.iter().filter(|m| m["user"]["bot"] != true).count());
         for m in &members {
             let _one_at_a_time = self.joining.lock().await;
             self.ensure_user(&m["user"], m).await?;
@@ -528,6 +526,7 @@ impl App {
         }
     }
 
+    /// Everyone whose account we made, so that we can also bring them into rooms.
     fn imported(&self) -> Result<HashSet<String>> {
         Ok(self.store.values("user:")?.into_iter().collect())
     }

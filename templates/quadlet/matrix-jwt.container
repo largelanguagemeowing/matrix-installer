@@ -6,7 +6,6 @@ After=matrix-egress.service
 [Container]
 ContainerName=matrix-jwt
 Image=${jwt_image}
-AutoUpdate=registry
 # SSRF containment: this service fetches URLs derived from client-supplied server names
 # (federation discovery), so it lives on its own network. It cannot reach Tuwunel or
 # LiveKit directly; Caddy answers for our own hostnames (see matrix-caddy.container).

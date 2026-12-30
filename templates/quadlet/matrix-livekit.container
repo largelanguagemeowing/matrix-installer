@@ -6,7 +6,6 @@ After=matrix-egress.service matrix-caddy.service
 [Container]
 ContainerName=matrix-livekit
 Image=${livekit_image}
-AutoUpdate=registry
 LogDriver=journald
 Network=matrix.network
 # Media and TURN are published on the public address. One UDP port (mux) keeps the firewall rule short.

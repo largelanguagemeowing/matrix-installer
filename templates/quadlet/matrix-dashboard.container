@@ -1,0 +1,24 @@
+[Unit]
+Description=Admin dashboard, join page, Discord import and roles
+Requires=matrix-egress.service
+After=matrix-egress.service matrix-tuwunel.service
+
+[Container]
+ContainerName=matrix-dashboard
+Image=matrix-dashboard.build
+LogDriver=journald
+Network=matrix.network
+EnvironmentFile=${conf_dir}/dashboard.env
+Volume=matrix-dashboard-data:/data
+# Requests to the host (installer/update.py), which only knows "check" and "update".
+Volume=${control_dir}:/control:z
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+
+[Service]
+Restart=always
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=default.target

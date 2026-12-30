@@ -6,7 +6,6 @@ After=matrix-egress.service
 [Container]
 ContainerName=matrix-dns
 Image=${dns_image}
-AutoUpdate=registry
 LogDriver=journald
 Network=matrix-dns.network
 # Bound to the outward addresses only: systemd-resolved already uses port 53 on loopback.

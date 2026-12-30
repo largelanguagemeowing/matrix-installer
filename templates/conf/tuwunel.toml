@@ -29,4 +29,4 @@ signal_execute = ["server backup-database"]
 [global.database.backup]
 path = "/backup"
 keep = 1
-${discord_config}
+${dashboard_registration}

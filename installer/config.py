@@ -47,6 +47,11 @@ class Paths:
         return self.home / ".local" / "share" / "matrix-stack" / "backups"
 
     @property
+    def control_dir(self) -> Path:
+        """Shared with the dashboard container: its requests, and what became of them."""
+        return self.state_dir / "control"
+
+    @property
     def state_dir(self) -> Path:
         return self.home / ".local" / "state" / "matrix-stack"
 
@@ -97,6 +102,10 @@ class Stack:
     discord_token: str = ""  # the bot's
     discord_client_id: str = ""
     discord_client_secret: str = ""
+    offsite_repository: str = ""  # restic's address of the encrypted copies; empty = none
+    offsite_password: str = ""
+    offsite_key_id: str = ""  # S3 only
+    offsite_key_secret: str = ""
 
     @property
     def bot_mxid(self) -> str:
@@ -117,7 +126,7 @@ class Stack:
 
     @property
     def dashboard_url(self) -> str:
-        return f"https://{self.matrix_host}/discord/"
+        return f"https://{self.matrix_host}/admin/"
 
     @property
     def hosts(self) -> tuple[str, ...]:
@@ -141,5 +150,15 @@ class Stack:
                 f"{paths.stack_file} belongs to a Synapse install. Its accounts and messages can't be carried over to\n"
                 "Tuwunel by this installer, so nothing was changed. Keep using the old version for that server, or install\n"
                 "this one on a fresh machine or under a different user.")
-        data["secrets"] = Secrets(**data["secrets"])
-        return cls(**data)
+        secrets = {**asdict(Secrets.generate()), **data["secrets"]}
+        added = secrets.keys() - data["secrets"].keys()
+        stack = cls(**{**data, "secrets": Secrets(**secrets)})
+        if added:  # a newer release needs secrets this install doesn't have yet
+            stack.save(paths)
+        return stack
+
+    @classmethod
+    def blank(cls, **fields: str) -> Stack:
+        """Just enough to reach the off-site backups before the real settings are back."""
+        return cls(server_name="", matrix_host="", chat_host="", rtc_host="", acme_email="", admin_user="",
+                   serve_apex_wellknown=False, secrets=Secrets.generate(), **fields)

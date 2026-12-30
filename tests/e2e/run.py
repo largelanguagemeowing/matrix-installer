@@ -2,7 +2,7 @@
 
     TUWUNEL=/path/to/tuwunel python3 -m tests.e2e.run
 
-Needs the Tuwunel binary (GitHub releases) and `cargo build` in migrate/. Uses ports 8008, 8090 and 9000.
+Needs the Tuwunel binary (GitHub releases) and `cargo build` in dashboard/. Uses ports 8008, 8090 and 9000.
 """
 
 import base64
@@ -27,7 +27,7 @@ from . import fake_discord as fake
 REPO = Path(__file__).resolve().parents[2]
 TUWUNEL = os.environ["TUWUNEL"]
 JOIN = "http://127.0.0.1:8090/join/"
-HS, DASH = "http://127.0.0.1:8008", "http://127.0.0.1:8090/discord/"
+HS, DASH = "http://127.0.0.1:8008", "http://127.0.0.1:8090/admin/"
 render.TUWUNEL_IP = provision.TUWUNEL_IP = "127.0.0.1"
 
 
@@ -84,7 +84,7 @@ def main(tmp: Path) -> None:
     (tmp / "appservices/jwt.yaml").write_text((paths.conf_dir / "lk-jwt-registration.yaml").read_text())
     conf = (paths.conf_dir / "tuwunel.toml").read_text()
     for a, b in (("/var/lib/tuwunel", f"{tmp}/data"), ("/config/appservices", f"{tmp}/appservices"), ('"/backup"', f'"{tmp}/backup"'),
-                 ("http://matrix-migrate:8080", "http://127.0.0.1:8090")):
+                 ("http://matrix-dashboard:8080", "http://127.0.0.1:8090")):
         assert a in conf, a
         conf = conf.replace(a, b)
     (tmp / "tuwunel.toml").write_text(conf)
@@ -96,10 +96,10 @@ def main(tmp: Path) -> None:
         procs.append(subprocess.Popen(cmd, env={**os.environ, **env}, stdout=log, stderr=log, cwd=REPO))
         return procs[-1]
 
-    env = dict(line.split("=", 1) for line in (paths.conf_dir / "migrate.env").read_text().splitlines() if line)
-    env |= {"DATABASE": f"{tmp}/import.db", "BIND": "127.0.0.1:8090", "DISCORD_API": fake.BASE + "/api",
-            "DISCORD_AUTHORIZE": fake.BASE + "/authorize", "JOIN_REDIRECT": JOIN + "callback", "DISCORD_CDN": fake.BASE + "/cdn", "DISCORD_MEDIA": fake.BASE + "/cdn"}
-    importer = str(REPO / "migrate/target/debug/matrix-migrate")
+    env = dict(line.split("=", 1) for line in (paths.conf_dir / "dashboard.env").read_text().splitlines() if line)
+    env |= {"DATABASE": f"{tmp}/dashboard.db", "BIND": "127.0.0.1:8090", "DISCORD_API": fake.BASE + "/api",
+            "DISCORD_AUTHORIZE": fake.BASE + "/authorize", "JOIN_URL": JOIN, "CONTROL": str(paths.control_dir), "DISCORD_CDN": fake.BASE + "/cdn", "DISCORD_MEDIA": fake.BASE + "/cdn"}
+    dashboard = str(REPO / "dashboard/target/debug/matrix-dashboard")
     auth = {"Authorization": "Basic " + base64.b64encode(f"admin:{stack.secrets.dashboard_password}".encode()).decode(), "X-Dashboard": "1"}
 
     def register(name, password, admin):
@@ -124,6 +124,10 @@ def main(tmp: Path) -> None:
         req = urllib.request.Request(JOIN, form, {"X-Forwarded-For": "198.51.100.7"})
         return urllib.request.urlopen(req, timeout=30).read().decode()
 
+    def use_invite(code, username, password="a password of mine"):
+        form = urllib.parse.urlencode({"invite": code, "username": username, "password": password, "again": password}).encode()
+        return urllib.request.urlopen(urllib.request.Request(JOIN, form), timeout=30).read().decode()
+
     def log_in(name, password):
         return http("POST", HS + "/_matrix/client/v3/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": name}, "password": password})[1]
 
@@ -132,7 +136,7 @@ def main(tmp: Path) -> None:
         server = start(TUWUNEL, "-c", str(tmp / "tuwunel.toml"))
         eventually(lambda: http("GET", HS + "/_matrix/client/versions")[0] == 200, "Tuwunel start")
         register("alice", "correct horse battery", True)
-        service = start(importer, **env)
+        service = start(dashboard, **env)
 
         # ---- before the button
         eventually(lambda: status()["step"].startswith("Ready"), "accounts prepared")
@@ -161,7 +165,7 @@ def main(tmp: Path) -> None:
         eventually(lambda: status()["copied"] > 60, "messages flowing")
         service.kill()
         service.wait()
-        service = start(importer, **env)
+        service = start(dashboard, **env)
         s = eventually(lambda: (x := status())["phase"] == "done" and x, "import finished", 240)
         ok("no errors", not s["error"], s["error"])
 
@@ -172,7 +176,7 @@ def main(tmp: Path) -> None:
             return http(method, HS + "/_matrix/client/v3" + path, body, {"Authorization": f"Bearer {token or alice}"})
 
         import sqlite3
-        kv = dict(sqlite3.connect(f"file:{tmp}/import.db?mode=ro", uri=True).execute("select k, v from kv").fetchall())
+        kv = dict(sqlite3.connect(f"file:{tmp}/dashboard.db?mode=ro", uri=True).execute("select k, v from kv").fetchall())
         bot = stack.secrets.discord_as_token
         q = urllib.parse.quote
         room = {n: kv["room:" + i] for n, i in dict(cat=fake.CAT, general=fake.GENERAL, news=fake.NEWS, secret=fake.SECRET, help=fake.FORUM, lounge=fake.VOICE, hidden=fake.HIDDEN).items()}
@@ -190,7 +194,7 @@ def main(tmp: Path) -> None:
             return {(e["type"], e["state_key"]): e["content"] for e in api("GET", f"/rooms/{q(room[name])}/state", token=bot)[1]}
 
         def joined(name):
-            return {k for (t, k), c in state(name).items() if t == "m.room.member" and c["membership"] == "join"} - {"@discord-import:example.org"}
+            return {k for (t, k), c in state(name).items() if t == "m.room.member" and c["membership"] == "join"} - {"@dashboard-bot:example.org"}
 
         g = history("general")
         bodies = [e["content"]["body"] for e in g]
@@ -255,6 +259,59 @@ def main(tmp: Path) -> None:
         eventually(lambda: status()["phase"] == "done" and history("general")[-1]["content"]["body"] == "late", "second run")
         ok("a second run copies only new messages", len(history("general")) == before + 1)
         ok("and keeps role changes made on Matrix", "@alice-4:example.org" in joined("secret") and "@carol:example.org" not in joined("secret"))
+
+        # ---- invite links and closing the door to Discord
+        def invite(**k):
+            return http("POST", DASH + "invites", k, auth)[1]["code"]
+
+        ok("inviting needs the password", http("POST", DASH + "invites", {}, {"X-Dashboard": "1"})[0] == 401)
+        code = invite(note="Frank", uses=1, days=7)
+        ok("an invite link shows a sign-up form", "Pick a username" in http("GET", f"{JOIN}?invite={code}")[1])
+        ok("bad names are refused", all("A username is" in use_invite(code, n) for n in ("x", "12345", "a b", "<b>")))
+        ok("taken names are refused", "taken" in use_invite(code, "carol") and "taken" in use_invite(code, "Alice"))
+        ok("Frank gets his account", "account is ready" in use_invite(code, "Frank"))
+        ok("and logs in", log_in("frank", "a password of mine").get("user_id") == "@frank:example.org")
+        ok("he sees the open channels, not the private one", eventually(lambda: "@frank:example.org" in joined("general"), "frank") and "@frank:example.org" not in joined("secret"))
+        ok("the link worked once", "already used" in use_invite(code, "greta") and "already used" in http("GET", f"{JOIN}?invite={code}")[1])
+        ok("expired links don't work", "already used" in use_invite(invite(days=0), "greta"))
+        code = invite()
+        http("POST", DASH + "invites/revoke", {"code": code}, auth)
+        ok("deleted links don't work", "already used" in use_invite(code, "greta"))
+        ok("made-up links don't work", "already used" in use_invite("0" * 32, "greta"))
+
+        page, _ = join_page(fake.ANN)
+        http("POST", DASH + "discord-join", {"open": False}, auth)
+        ok("closed: no more joining through Discord", "need an invite" in http("GET", JOIN)[1] and "need an invite" in http("GET", JOIN + "discord")[1])
+        ok("not even with a form that is already open", "account is ready" not in choose_password(page, "anns own password"))
+        ok("invite links still work", "account is ready" in use_invite(invite(uses=5), "greta"))
+        http("POST", DASH + "discord-join", {"open": True}, auth)
+        ok("reopened, Ann can still come", "account is ready" in choose_password(page, "anns own password"))
+
+        # ---- the update panel only leaves a request for the host
+        request = paths.control_dir / "request"
+        ok("only known requests", http("POST", DASH + "update", {"do": "rm"}, auth)[0] == 400 and not request.exists())
+        ok("asking for an update", http("POST", DASH + "update", {"do": "update"}, auth)[0] == 204 and request.read_text() == "update")
+        (paths.control_dir / "status.json").write_text(json.dumps({"current": "v1.0.0", "available": {"version": "v1.1.0"}}))
+        ok("the dashboard shows the new version", status()["update"]["available"]["version"] == "v1.1.0")
+
+        # ---- without the bot, and without ever having had Discord
+        http("POST", DASH + "discord-join", {"open": False}, auth)
+        service.kill()
+        service.wait()
+        service = start(dashboard, **{**env, "DISCORD_TOKEN": "revoked"})
+        s = eventually(lambda: (x := status())["step"] == "Done" and x, "restart")
+        time.sleep(2)
+        ok("closed and done, it runs without the bot", status()["error"] == "" and status()["server"] == "Friends", s)
+        http("POST", DASH + "roles", {"user": "@frank:example.org", "roles": ["1003"]}, auth)
+        ok("and roles still work", eventually(lambda: "@frank:example.org" in joined("secret"), "role"))
+        service.kill()
+        service.wait()
+        service = start(dashboard, **{k: v for k, v in env.items() if k not in ("DISCORD_SERVER", "DISCORD_TOKEN", "DISCORD_CLIENT_ID", "DISCORD_CLIENT_SECRET")}
+                        | {"DATABASE": f"{tmp}/plain.db", "DISCORD_SERVER": ""})
+        s = eventually(status, "plain start")
+        ok("without Discord there is no Discord section", (s["discord"], s["discord_open"], s["server"]) == (False, False, "example.org"), s)
+        ok("and the import can't be started", http("POST", DASH + "bridge", {"mode": "ghosts"}, auth)[0] == 400)
+        ok("inviting works", "account is ready" in use_invite(invite(uses=1), "henry"))
 
         # ---- backup, as `just backup` does it
         server.send_signal(12)

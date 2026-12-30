@@ -8,21 +8,13 @@ import time
 from pathlib import Path
 from string import Template
 
+from . import images
 from .config import Paths, Stack
 
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 REPO_DIR = TEMPLATES.parent
 
-# Single source of truth for every image in the stack (also used by the scanner).
-IMAGES = {
-    "tuwunel_image": "ghcr.io/matrix-construct/tuwunel:v2.1.1",  # pinned: read the release notes before raising it
-    "dns_image": "docker.io/coredns/coredns:latest",
-    "caddy_image": "docker.io/library/caddy:2-alpine",
-    "livekit_image": "docker.io/livekit/livekit-server:latest",
-    "jwt_image": "ghcr.io/element-hq/lk-jwt-service:latest",
-    "pinniped_image": "ghcr.io/largelanguagemeowing/pinniped:latest",  # linux/amd64 only
-    "trivy_image": "ghcr.io/aquasecurity/trivy:latest",
-}
+IMAGES = images.load()
 
 
 # Tuwunel listens only on this address of the `matrix` network, so the JWT service (which shares
@@ -44,34 +36,26 @@ def livekit_ip_config(stack: Stack) -> str:
 
 def wanted(name: str, stack: Stack) -> bool:
     """Files that belong to an optional part of the stack are only written when it is on."""
-    if name.startswith(("matrix-migrate.", "migrate.")):
-        return bool(stack.discord_server)
     if name.startswith("matrix-dns.") or name in ("Corefile", "zone.db"):
         return stack.own_dns
     return True
 
 
-def discord_config(stack: Stack) -> str:
-    """The import service's registration. It covers every account here, because imported people keep their
-    usernames, so its token is as powerful as the homeserver's own files."""
-    if not stack.discord_server:
-        return ""
+def dashboard_registration(stack: Stack) -> str:
+    """The dashboard service's registration. It covers every account here, because it creates them
+    under ordinary usernames, so its token is as powerful as the homeserver's own files."""
     s, q = stack.secrets, json.dumps  # JSON strings are valid TOML strings
     return f"""
-[global.appservice.discord-import]
-url = "http://matrix-migrate:8080"
+[global.appservice.dashboard-bot]
+url = "http://matrix-dashboard:8080"
 as_token = {q(s.discord_as_token)}
 hs_token = {q(s.discord_hs_token)}
-sender_localpart = "discord-import"
+sender_localpart = "dashboard-bot"
 
-[[global.appservice.discord-import.users]]
+[[global.appservice.dashboard-bot.users]]
 exclusive = false
 regex = {q("^@.*:" + stack.server_name.replace(".", "[.]") + "$")}
 """
-
-
-def discord_route(stack: Stack, path: str) -> str:
-    return f"\thandle {path} {{\n\t\treverse_proxy matrix-migrate:8080\n\t}}\n" if stack.discord_server else ""
 
 
 def local_address(family: socket.AddressFamily, probe: str) -> str | None:
@@ -170,12 +154,12 @@ def template_values(stack: Stack, paths: Paths) -> dict[str, str]:
         "admin_user": stack.admin_user,
         "discord_server": stack.discord_server,
         "discord_token": stack.discord_token,
-        "discord_config": discord_config(stack),
+        "dashboard_registration": dashboard_registration(stack),
         "discord_client_id": stack.discord_client_id,
         "discord_client_secret": stack.discord_client_secret,
-        "discord_redirect": stack.discord_redirect,
-        "dashboard_route": discord_route(stack, "/discord/*"),
-        "join_route": discord_route(stack, "/join/*"),
+        "join_url": stack.join_url,
+        "offsite": "yes" if stack.offsite_repository else "",
+        "control_dir": str(paths.control_dir),
         "dns_ports": dns_ports(stack),
         "dns_records": dns_records(stack),
         "dns_serial": str(int(time.time())),
@@ -195,7 +179,8 @@ def is_secret(dest: Path) -> bool:
 def render_all(stack: Stack, paths: Paths) -> list[Path]:
     """Write every template; unresolved ${vars} raise KeyError rather than ship broken config."""
     values = template_values(stack, paths)
-    paths.caddy_data_dir.mkdir(parents=True, exist_ok=True)
+    for folder in (paths.caddy_data_dir, paths.control_dir):
+        folder.mkdir(parents=True, exist_ok=True)
     written = []
     for src in sorted(p for p in TEMPLATES.rglob("*") if p.is_file()):
         dest = _destination(src, paths)
@@ -206,5 +191,9 @@ def render_all(stack: Stack, paths: Paths) -> list[Path]:
         dest.write_text(Template(src.read_text()).substitute(values))
         dest.chmod(0o600 if is_secret(dest) else 0o644)
         written.append(dest)
+    # A release may drop files; units left behind would keep running. Everything matching here is ours.
+    for old in [*paths.quadlet_dir.glob("*"), *paths.systemd_dir.glob("matrix-*")]:
+        if old.is_file() and old not in written:
+            old.unlink()
     paths.conf_dir.chmod(0o700)  # secrets live in here; keep other local users out
     return written

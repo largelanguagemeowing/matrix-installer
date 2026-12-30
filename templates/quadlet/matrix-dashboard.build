@@ -1,0 +1,11 @@
+[Unit]
+Description=Build the dashboard service
+
+[Build]
+ImageTag=localhost/matrix-dashboard:latest
+SetWorkingDirectory=${repo_dir}/dashboard
+File=${repo_dir}/dashboard/Containerfile
+
+[Service]
+# Compiling takes a few minutes the first time.
+TimeoutStartSec=3600

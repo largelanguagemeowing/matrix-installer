@@ -1,0 +1,8 @@
+[Unit]
+Description=Notice requests from the dashboard
+
+[Path]
+PathExists=${control_dir}/request
+
+[Install]
+WantedBy=default.target

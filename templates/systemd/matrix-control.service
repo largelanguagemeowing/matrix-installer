@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for or install a new release, as asked in the dashboard
+
+[Service]
+Type=oneshot
+WorkingDirectory=${repo_dir}
+ExecStart=/usr/bin/python3 -m installer.update --requested
+# Compiling, backing up and a database upgrade together can take long.
+TimeoutStartSec=4h

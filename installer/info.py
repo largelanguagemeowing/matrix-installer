@@ -18,12 +18,17 @@ def answer(query: str) -> str:
         return " ".join(services.services(stack))
     if query == "journal-args":
         return " + ".join(f"CONTAINER_NAME={c}" for c in services.services(stack))
-    if query == "discord":
-        if not stack.discord_server:
-            return "Discord import is not set up. Run: just discord"
-        return (f"Discord import: {stack.dashboard_url}\n  user: admin\n  password: {stack.secrets.dashboard_password}\n"
-                f"Send your friends this link to create their account: {stack.join_url}\n"
-                "When everyone who wants to has joined, open the dashboard and press Bridge.")
+    if query == "dashboard":
+        lines = [f"Your chat:       https://{stack.chat_host}", f"Your dashboard:  {stack.dashboard_url}",
+                 f"                 user admin, password {stack.secrets.dashboard_password}"]
+        if stack.discord_server:
+            lines += ["", f"Send your Discord friends this link to create their account: {stack.join_url}",
+                      "When everyone who wants to has joined, open the dashboard and press Bridge."]
+        else:
+            lines.append("Create invite links for your friends there. To bring over a Discord server: just discord")
+        if not stack.offsite_repository:
+            lines += ["", "Your backups are only on this server. To keep encrypted copies elsewhere: just offsite"]
+        return "\n".join(lines)
     raise SystemExit(f"unknown query {query}")
 
 

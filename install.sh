@@ -3,11 +3,13 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/largelanguagemeowing/matrix-installer/main/install.sh -o install.sh && bash install.sh
 #
+# `bash install.sh --restore` instead brings back a server from its off-site backup.
 # Safe to run again. Everything runs as the unprivileged user "matrix".
 set -euo pipefail
 
 REPO=${REPO:-https://github.com/largelanguagemeowing/matrix-installer}
-BRANCH=${BRANCH:-main}
+recipe=install
+[ "${1:-}" != --restore ] || recipe=recover
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\n%s\n' "$*" >&2; exit 1; }
 
@@ -19,9 +21,9 @@ say "Installing what the server needs (a few minutes)"
 if command -v apt-get >/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -q
-    apt-get install -yq podman passt uidmap nftables iproute2 python3 git just curl ca-certificates systemd-container dbus-user-session
+    apt-get install -yq podman passt uidmap openssh-client nftables iproute2 python3 git just curl ca-certificates systemd-container dbus-user-session
 elif command -v dnf >/dev/null; then
-    dnf install -yq podman passt shadow-utils nftables iproute python3 git just curl systemd-container
+    dnf install -yq podman passt shadow-utils openssh-clients nftables iproute python3 git just curl systemd-container
 else
     die "Unsupported system. Please pick Debian 13 or a current Fedora when creating the server."
 fi
@@ -53,12 +55,16 @@ elif command -v ufw >/dev/null && [[ $(ufw status) == *'Status: active'* ]]; the
 fi
 
 as_matrix() { machinectl -q shell matrix@.host /bin/bash -c "$1"; }
-[ -d /home/matrix/matrix-installer ] ||
-    runuser -u matrix -- git clone -q --branch "$BRANCH" "$REPO" /home/matrix/matrix-installer
+if [ ! -d /home/matrix/matrix-installer ]; then
+    runuser -u matrix -- git clone -q "$REPO" /home/matrix/matrix-installer
+    # The newest release; before the first one, whatever is on the main branch.
+    release=$(runuser -u matrix -- git -C /home/matrix/matrix-installer tag --list 'v*' --sort=-v:refname | head -1)
+    [ -z "$release" ] || runuser -u matrix -- git -C /home/matrix/matrix-installer checkout -q --detach "$release"
+fi
 
 say "Now a few questions"
 # machinectl gives a real login session (systemd --user needs one) but always exits 0, hence the marker.
 rm -f /home/matrix/.matrix-installed
-as_matrix 'cd ~/matrix-installer && just install && touch ~/.matrix-installed'
+as_matrix 'cd ~/matrix-installer && just '"$recipe"' && touch ~/.matrix-installed'
 [ -e /home/matrix/.matrix-installed ] || die "Not finished. Fix what is shown above, then run:  bash install.sh"
 rm -f /home/matrix/.matrix-installed

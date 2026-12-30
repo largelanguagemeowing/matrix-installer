@@ -6,5 +6,5 @@ RUN cargo build --release --locked
 
 FROM docker.io/library/debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/target/release/matrix-migrate /usr/local/bin/
-CMD ["matrix-migrate"]
+COPY --from=build /src/target/release/matrix-dashboard /usr/local/bin/
+CMD ["matrix-dashboard"]

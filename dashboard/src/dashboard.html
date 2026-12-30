@@ -2,7 +2,7 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Discord import</title>
+<title>Chat server</title>
 <style>
   :root { color-scheme: light dark; --line: light-dark(#d9dbe1, #353841); --dim: light-dark(#5d6270, #a0a5b3);
           --go: light-dark(#17694a, #5fcf9f); --bad: light-dark(#ab2b2b, #ff9a9a); }
@@ -16,15 +16,48 @@
            border: 1px solid var(--go); background: var(--go); color: light-dark(#fff, #10231b); }
   button.plain { background: none; color: inherit; border-color: var(--line); }
   table { width: 100%; border-collapse: collapse; } td { padding: .4rem .5rem .4rem 0; border-top: 1px solid var(--line); }
-  td.n { text-align: right; font-variant-numeric: tabular-nums; } td:has(progress) { width: 30%; } progress { display: block; width: 100%; min-width: 4rem; accent-color: var(--go); }
+  td.n { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; } td:has(progress) { width: 30%; } progress { display: block; width: 100%; min-width: 4rem; accent-color: var(--go); }
   select { font: inherit; padding: .3rem; max-width: 100%; } [hidden] { display: none; }
-  li { overflow-wrap: anywhere; }
+  li, pre, td:first-child { overflow-wrap: anywhere; } pre { white-space: pre-wrap; font: inherit; border-left: 3px solid var(--line); padding-left: 1rem; }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: end; margin-bottom: .75rem; }
+  .row input, .row select { display: block; } input:not([type]) { font: inherit; padding: .3rem; max-width: 100%; }
+  td button.plain { padding: .15rem .7rem; font-weight: 400; }
 </style>
-<h1 id="server">Discord import</h1>
-<p id="step" role="status">Connecting…</p>
+<h1 id="server">Chat server</h1>
 <p id="error" role="alert"></p>
 
+<section>
+  <h2>Version</h2>
+  <p><span id="version">…</span> <span id="update-step" class="dim" role="status"></span></p>
+  <div id="available" hidden>
+    <p><strong id="new-version"></strong> is out.</p>
+    <pre id="notes"></pre>
+    <p class="dim">The chat is offline for a few minutes. A backup is made first, and if the new version doesn't work,
+      the old one comes back by itself.</p>
+    <button id="update">Update</button>
+  </div>
+  <button id="check" class="plain">Look for updates</button>
+  <p id="offsite" class="dim" hidden>Your backups are only on this server. If it is lost, so is everything. Run
+    <code>just offsite</code> on the server to keep encrypted copies elsewhere.</p>
+</section>
+
+<section>
+  <h2>Invite links</h2>
+  <form id="new-invite" class="row">
+    <label>For <input name="note" maxlength="60" placeholder="optional note"></label>
+    <label>People <select name="uses"><option value="1">1</option><option value="10">10</option><option value="100">100</option><option value="">no limit</option></select></label>
+    <label>Valid for <select name="days"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="">ever</option></select></label>
+    <button>Create link</button>
+  </form>
+  <table><tbody id="invites"></tbody></table>
+</section>
+
+<section id="discord" hidden>
+<h2>Coming from Discord</h2>
+<p id="step" role="status"></p>
 <p><strong id="joined"></strong> <span id="names" class="dim"></span></p>
+<label><input type="checkbox" id="open"> Members of the Discord server can create their account at <a id="join-link"></a></label>
+<p id="closed" class="dim" hidden>Closed. New people need an invite link. If the import is done, you can remove the bot from Discord.</p>
 
 <form id="start">
   <fieldset>
@@ -36,6 +69,7 @@
   <button id="go">Bridge</button>
 </form>
 <button id="pause" class="plain" hidden>Pause</button>
+</section>
 
 <section id="progress" hidden>
   <h2>Channels</h2>
@@ -59,15 +93,32 @@ const send = async (path, body = {}) => {
   const r = await fetch(path, { method: "POST", headers: { "X-Dashboard": "1", "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (!r.ok) throw new Error(await r.text() || r.statusText);
 };
-let rolesLoaded = false, roles = [], members = [];
+let rolesLoaded = false, roles = [], members = [], updating = false, invitesShown = "";
 
 async function refresh() {
   try {
-    const s = await (await fetch("status")).json();
+    const answer = await fetch("status");
+    if (!answer.ok) throw new Error(answer.statusText);
+    const s = await answer.json(), u = s.update;
     const running = s.phase === "running";
-    $("server").textContent = s.server || "Discord import";
-    $("step").textContent = s.step;
+    updating = !!u.running;
+    $("server").textContent = s.server;
     $("error").textContent = s.error && s.error + "\nTrying again every 30 seconds.";
+
+    $("version").textContent = u.current ? `Version ${u.current}.` : "Not checked yet.";
+    $("update-step").textContent = u.running ? u.step : u.error ? "Problem: " + u.error : u.available ? "" : u.result || (u.checked ? "This is the newest." : "");
+    $("available").hidden = !u.available || updating;
+    $("check").hidden = !!u.available || updating;
+    $("new-version").textContent = u.available?.version ?? "";
+    $("notes").textContent = u.available?.notes ?? "";
+    $("offsite").hidden = s.offsite;
+
+    if (invitesShown !== (invitesShown = JSON.stringify(s.invites))) showInvites(s);
+    $("discord").hidden = !s.discord;
+    $("step").textContent = s.step;
+    $("open").checked = s.discord_open;
+    $("closed").hidden = s.discord_open;
+    $("join-link").textContent = $("join-link").href = s.join_url;
     $("joined").textContent = `${s.joined.length} of ${s.members} members have created their account.`;
     $("names").textContent = s.joined.slice(0, 30).join(", ");
     $("start").hidden = running;
@@ -88,8 +139,44 @@ async function refresh() {
     $("warnings").replaceChildren(...s.warnings.map(w => el("li", w)));
     if (s.phase === "done" && !rolesLoaded) { rolesLoaded = true; await loadRoles(); }
     if (running) rolesLoaded = false;
-  } catch (e) { $("error").textContent = "Can't reach the import service: " + e.message; }
+  } catch (e) {
+    $("error").textContent = updating ? "The update is being installed. This page comes back by itself in a few minutes."
+      : "Can't reach the server: " + e.message;
+  }
 }
+
+function showInvites(s) {
+  $("invites").replaceChildren(...s.invites.map(i => {
+    const row = el("tr"), link = `${s.join_url}?invite=${i.code}`, actions = el("td", "", "n");
+    const until = i.expires ? `until ${new Date(i.expires * 1000).toLocaleDateString()}` : "no end date";
+    const left = i.left === null ? "no limit" : `${i.left} left`;
+    if (i.usable) {
+      const copy = el("button", "Copy", "plain");
+      copy.onclick = async () => { await navigator.clipboard.writeText(link); copy.textContent = "Copied"; };
+      actions.append(copy, " ");
+    }
+    const remove = el("button", "Delete", "plain");
+    remove.onclick = () => act("invites/revoke", { code: i.code });
+    actions.append(remove);
+    const what = el("td", i.note || "Invite");
+    if (i.usable) what.append(el("br"), el("span", link, "dim"));
+    row.append(what, el("td", i.usable ? `${left}, ${until}` : "no longer works", "dim"), actions);
+    return row;
+  }));
+}
+const act = async (path, body) => {
+  try { await send(path, body); } catch (e) { $("error").textContent = e.message; return; }
+  refresh();
+};
+$("new-invite").onsubmit = e => {
+  e.preventDefault();
+  const f = new FormData(e.target), number = v => v ? Number(v) : null;
+  act("invites", { note: f.get("note"), uses: number(f.get("uses")), days: number(f.get("days")) });
+  e.target.reset();
+};
+$("open").onchange = e => act("discord-join", { open: e.target.checked });
+$("check").onclick = () => { $("update-step").textContent = "Looking…"; act("update", { do: "check" }); };
+$("update").onclick = () => { $("available").hidden = true; act("update", { do: "update" }); };
 
 async function loadRoles() {
   ({ roles, members } = await (await fetch("roles")).json());
