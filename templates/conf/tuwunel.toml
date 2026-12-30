@@ -1,0 +1,32 @@
+[global]
+server_name = "${server_name}"
+database_path = "/var/lib/tuwunel"
+appservice_dir = "/config/appservices"
+
+[global.http]
+# Caddy sees real client addresses (socket activation) and overwrites this header.
+ip_source = "rightmost_x_forwarded_for"
+max_request_size = "100 MiB"
+
+[global.http.listen]
+address = ["${tuwunel_ip}"]
+port = 8008
+
+[global.well_known]
+client = "https://${matrix_host}"
+server = "${matrix_host}:443"
+livekit_url = "https://${matrix_host}/livekit/jwt"
+
+# Public registration stays off; `just user` creates accounts with this secret.
+[global.registration]
+shared_secret = "${registration_secret}"
+grant_admin_to_first_user = false
+
+# `just backup` sends SIGUSR2 and waits for the result.
+[global.admin]
+signal_execute = ["server backup-database"]
+
+[global.database.backup]
+path = "/backup"
+keep = 1
+${discord_config}

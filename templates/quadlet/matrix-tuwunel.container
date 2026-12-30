@@ -1,0 +1,35 @@
+[Unit]
+Description=Tuwunel Matrix homeserver
+Requires=matrix-egress.service
+After=matrix-egress.service
+
+[Container]
+ContainerName=matrix-tuwunel
+Image=${tuwunel_image}
+LogDriver=journald
+Network=matrix.network:ip=${tuwunel_ip}
+# Reaches lk-jwt-service for the application-service proxy (matrix-jwt.container).
+Network=matrix-jwt.network
+# No published port: it trusts X-Forwarded-For, which only Caddy may set.
+Environment=TUWUNEL_CONFIG=/config/tuwunel.toml
+Volume=${conf_dir}/tuwunel.toml:/config/tuwunel.toml:ro,Z
+Volume=${conf_dir}/lk-jwt-registration.yaml:/config/appservices/lk-jwt.yaml:ro,Z
+Volume=matrix-tuwunel-data:/var/lib/tuwunel
+Volume=matrix-tuwunel-backup:/backup
+# The database's thread pool grows with the core count and can exceed Podman's default of 2048.
+PodmanArgs=--pids-limit=16384 --stop-timeout=1800
+# exec form: the image has no shell
+HealthCmd=["/usr/bin/tuwunel", "--health-check"]
+HealthInterval=15s
+# An upgrade may migrate the database on first start, which must not be interrupted.
+HealthStartPeriod=1800s
+Notify=healthy
+NoNewPrivileges=true
+
+[Service]
+Restart=always
+TimeoutStartSec=1830
+TimeoutStopSec=1830
+
+[Install]
+WantedBy=default.target

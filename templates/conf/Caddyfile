@@ -32,11 +32,11 @@ ${wellknown}
 		reverse_proxy matrix-jwt:8080
 	}
 
-	# Client API, federation and media only. /_synapse/admin is deliberately not proxied.
-	@synapse path /_matrix/* /_synapse/client/*
-	handle @synapse {
-		reverse_proxy ${synapse_ip}:8008
+	# Client API, federation and media. /_synapse/admin is deliberately not proxied.
+	handle /_matrix/* {
+		reverse_proxy ${tuwunel_ip}:8008
 	}
+${dashboard_route}
 
 	handle {
 		respond 404
@@ -50,7 +50,9 @@ ${chat_host} {
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
 	}
-	reverse_proxy matrix-pinniped:8080
+${join_route}	handle {
+		reverse_proxy matrix-pinniped:8080
+	}
 }
 
 ${rtc_host} {

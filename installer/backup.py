@@ -1,9 +1,9 @@
-"""Backup, verified restore and Postgres major upgrade.
+"""Backup and verified restore.
 
-A backup is a directory holding a `pg_dump -Fc` of Synapse's database, an export of the Synapse
-data volume (signing key + media), the stack config (which holds every secret) and a manifest
-with checksums and row counts. `verify` proves a backup is restorable by loading it into a
-throwaway Postgres and comparing counts; it is what the daily timer runs after each backup.
+A backup is a directory holding a consistent copy of Tuwunel's database (taken while it runs; it includes
+the server's signing key), the uploaded media, the Discord import's progress, the stack config (which holds
+every secret) and a manifest with checksums. `verify` proves a backup is restorable by restoring it with a
+throwaway Tuwunel; it is what the daily timer runs after each backup.
 
 Backups contain secrets and your server's signing key: encrypt them before they leave this host.
 """
@@ -11,7 +11,6 @@ Backups contain secrets and your server's signing key: encrypt them before they 
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import hashlib
 import json
 import shutil
@@ -21,14 +20,15 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .services import EDGE
 from .config import Paths, Stack
-from .render import postgres_image, render_all
+from .render import IMAGES, render_all
+from .services import services
 
-PG = "matrix-postgres"
-SYNAPSE_VOLUME = "matrix-synapse-data"
-PG_VOLUME = "matrix-postgres-data"
-COUNTED_TABLES = ("users", "events", "rooms")
+SERVER = "matrix-tuwunel"
+DATA_VOLUME = "matrix-tuwunel-data"
+BACKUP_VOLUME = "matrix-tuwunel-backup"
+IMPORT = "matrix-migrate"
+IMPORT_VOLUME = "matrix-migrate-data"
 KEEP_DEFAULT = 7
 
 
@@ -43,6 +43,10 @@ def run(*cmd: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return proc
 
 
+def systemctl(*args: str, check: bool = True) -> bool:
+    return run("systemctl", "--user", *args, check=check).returncode == 0
+
+
 def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -51,13 +55,8 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def row_counts(container: str) -> dict[str, int]:
-    counts = {}
-    for table in COUNTED_TABLES:
-        out = run("podman", "exec", container, "psql", "-U", "synapse", "-d", "synapse", "-tAc",
-                  f"select count(*) from {table}").stdout.strip()
-        counts[table] = int(out)
-    return counts
+def volume_path(name: str) -> str:
+    return run("podman", "volume", "inspect", "-f", "{{.Mountpoint}}", name).stdout.strip()
 
 
 # ---- backup -----------------------------------------------------------------------------
@@ -77,20 +76,41 @@ def backup(paths: Paths) -> Path:
     return dest
 
 
-def _write_backup(paths: Paths, dest: Path, stamp: str) -> None:
-    counts = row_counts(PG)
-    with (dest / "db.dump").open("wb") as f:
-        proc = subprocess.run(["podman", "exec", PG, "pg_dump", "-U", "synapse", "-Fc", "synapse"],
-                              stdout=f, stderr=subprocess.PIPE)
-    if proc.returncode != 0:
-        raise BackupError(f"pg_dump failed: {proc.stderr.decode().strip()}")
-    run("podman", "volume", "export", SYNAPSE_VOLUME, "--output", str(dest / "synapse-data.tar"))
-    shutil.copy2(paths.stack_file, dest / "stack.json")
+def database_backups() -> set[int]:
+    """IDs of the finished backups in RocksDB's backup repository (it writes meta/<id> last)."""
+    listing = run("podman", "unshare", "ls", volume_path(BACKUP_VOLUME) + "/meta", check=False).stdout.split()
+    return {int(n) for n in listing if n.isdigit()}
 
+
+def snapshot_database(timeout: float = 1800) -> None:
+    before = max(database_backups(), default=0)
+    run("podman", "kill", "--signal", "USR2", SERVER)  # tuwunel.toml: signal_execute
+    deadline = time.monotonic() + timeout
+    while max(database_backups(), default=0) <= before:
+        if time.monotonic() > deadline:
+            raise BackupError("Tuwunel did not finish its database backup; see `just logs tuwunel`")
+        time.sleep(1)
+
+
+def _write_backup(paths: Paths, dest: Path, stamp: str) -> None:
+    snapshot_database()
+    run("podman", "volume", "export", BACKUP_VOLUME, "--output", str(dest / "database.tar"))
+    data = volume_path(DATA_VOLUME)
+    # Media files are never modified once written, so copying them while the server runs is safe.
+    run("podman", "unshare", "sh", "-c", 'mkdir -p "$1/media" && tar -cf "$2" -C "$1" media', "sh", data, str(dest / "media.tar"))
+    if Stack.load(paths).discord_server:
+        running = systemctl("is-active", "--quiet", IMPORT, check=False)
+        systemctl("stop", IMPORT, check=False)  # it resumes where it stopped
+        try:
+            run("podman", "volume", "create", "--ignore", IMPORT_VOLUME)
+            run("podman", "volume", "export", IMPORT_VOLUME, "--output", str(dest / "discord-import.tar"))
+        finally:
+            if running:
+                systemctl("start", "--no-block", IMPORT)
+    shutil.copy2(paths.stack_file, dest / "stack.json")
     manifest = {
         "created": stamp,
-        "postgres_major": Stack.load(paths).postgres_major,
-        "counts": counts,
+        "tuwunel": IMAGES["tuwunel_image"],
         "files": {p.name: sha256(p) for p in sorted(dest.iterdir())},
     }
     (dest / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -112,116 +132,74 @@ def latest(paths: Paths) -> Path:
     return dirs[-1]
 
 
-# ---- verify -----------------------------------------------------------------------------
+# ---- verify and restore -----------------------------------------------------------------
 
 
 def check_files(backup_dir: Path) -> dict:
     manifest = json.loads((backup_dir / "MANIFEST.json").read_text())
+    for name in ("database.tar", "media.tar", "stack.json"):
+        if name not in manifest["files"]:
+            raise BackupError(f"{backup_dir} has no {name}")
     for name, digest in manifest["files"].items():
         if sha256(backup_dir / name) != digest:
             raise BackupError(f"{name} does not match its checksum; the backup is corrupt")
-    # the signing key is what makes this server *this* server: a backup without it isn't restorable
-    listing = run("tar", "-tf", str(backup_dir / "synapse-data.tar")).stdout
-    if not any(line.rstrip().endswith("signing.key") for line in listing.splitlines()):
-        raise BackupError("synapse-data.tar has no signing.key")
     return manifest
 
 
-def verify(paths: Paths, backup_dir: Path) -> None:
-    """Restore the dump into a throwaway Postgres and compare row counts with the manifest."""
+def restore_command(*commands: str) -> list[str]:
+    """Restore the newest database backup, run admin commands without serving anyone, and exit."""
+    executes = [a for c in (*commands, "server shutdown") for a in ("--execute", c)]
+    return ["--restore-backup", "--maintenance", *executes]
+
+
+def restore_database(image: str, server_name: str, data: str, repository: str, *commands: str) -> None:
+    run("podman", "run", "--rm", "--network", "none", "--pids-limit", "16384",
+        "-e", f"TUWUNEL_SERVER_NAME={server_name}", "-e", "TUWUNEL_DATABASE_PATH=/var/lib/tuwunel",
+        "-e", "TUWUNEL_DATABASE__BACKUP__PATH=/backup",
+        "-v", f"{data}:/var/lib/tuwunel", "-v", f"{repository}:/backup", image, *restore_command(*commands))
+
+
+def load_volume(name: str, tar: Path) -> None:
+    run("podman", "volume", "rm", "-f", name, check=False)
+    run("podman", "volume", "create", name)
+    run("podman", "volume", "import", name, str(tar))
+
+
+def verify(backup_dir: Path) -> None:
+    """Restore into throwaway volumes and make Tuwunel open the result and find the admin account."""
     manifest = check_files(backup_dir)
-    name = "matrix-verify-pg"
-    run("podman", "rm", "-f", name, check=False)
-    run("podman", "run", "-d", "--rm", "--name", name, "--network", "none", "--tmpfs", "/var/lib/postgresql/data",
-        "-e", "POSTGRES_USER=synapse", "-e", "POSTGRES_PASSWORD=verify", "-e", "POSTGRES_DB=synapse",
-        "-e", "POSTGRES_INITDB_ARGS=--encoding=UTF-8 --lc-collate=C --lc-ctype=C",
-        postgres_image(manifest["postgres_major"]))
+    stack = json.loads((backup_dir / "stack.json").read_text())
+    data, repository = "matrix-verify-data", "matrix-verify-backup"
     try:
-        for _ in range(60):
-            # the image's init phase restarts the server once, so require two consecutive successes
-            if all(run("podman", "exec", name, "pg_isready", "-U", "synapse", "-d", "synapse", check=False).returncode == 0
-                   for _ in range(2)):
-                break
-            time.sleep(1)
-        else:
-            raise BackupError("throwaway Postgres never became ready")
-        with (backup_dir / "db.dump").open("rb") as f:
-            proc = subprocess.run(["podman", "exec", "-i", name, "pg_restore", "-U", "synapse", "-d", "synapse",
-                                   "--no-owner", "--exit-on-error"], stdin=f, capture_output=True)
-        if proc.returncode != 0:
-            raise BackupError(f"pg_restore failed: {proc.stderr.decode().strip()}")
-        restored = row_counts(name)
-        if restored != manifest["counts"]:
-            raise BackupError(f"row counts differ: backup said {manifest['counts']}, restore has {restored}")
+        load_volume(repository, backup_dir / "database.tar")
+        run("podman", "volume", "rm", "-f", data, check=False)
+        restore_database(manifest["tuwunel"], stack["server_name"], data, repository,
+                         f"users list-joined-rooms {stack['admin_user']}")
+        run("podman", "unshare", "tar", "-tf", str(backup_dir / "media.tar"))
     finally:
-        run("podman", "rm", "-f", name, check=False)
-
-
-# ---- restore ----------------------------------------------------------------------------
-
-
-def systemctl(*args: str, check: bool = True) -> None:
-    run("systemctl", "--user", *args, check=check)
+        for volume in (data, repository):
+            run("podman", "volume", "rm", "-f", volume, check=False)
 
 
 def restore(paths: Paths, backup_dir: Path, restore_config: bool) -> None:
-    verify(paths, backup_dir)  # never wipe a live database for a backup we haven't proven loads
+    verify(backup_dir)  # never wipe live data for a backup we haven't proven loads
     if restore_config:
         paths.config_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(backup_dir / "stack.json", paths.stack_file)
         paths.stack_file.chmod(0o600)
         render_all(Stack.load(paths), paths)
         systemctl("daemon-reload")
-    systemctl("stop", "matrix-synapse", *EDGE, check=False)
-    systemctl("start", PG)
-    with (backup_dir / "db.dump").open("rb") as f:
-        proc = subprocess.run(["podman", "exec", "-i", PG, "pg_restore", "-U", "synapse", "-d", "synapse",
-                               "--clean", "--if-exists", "--no-owner"], stdin=f, capture_output=True)
-    if proc.returncode != 0:
-        raise BackupError(f"pg_restore failed: {proc.stderr.decode().strip()}")
-    run("podman", "volume", "rm", "-f", SYNAPSE_VOLUME, check=False)
-    run("podman", "volume", "create", SYNAPSE_VOLUME)
-    run("podman", "volume", "import", SYNAPSE_VOLUME, str(backup_dir / "synapse-data.tar"))
-    systemctl("start", "matrix-synapse", *EDGE)
-
-
-# ---- postgres major upgrade --------------------------------------------------------------
-
-
-def upgrade_postgres(paths: Paths, new_major: int) -> None:
     stack = Stack.load(paths)
-    if new_major <= stack.postgres_major:
-        raise BackupError(f"already on {stack.postgres_major}; Postgres cannot be downgraded")
-    systemctl("stop", *EDGE, check=False)  # nothing may write while we dump
-    dest = backup(paths)
-    verify(paths, dest)
-    counts = json.loads((dest / "MANIFEST.json").read_text())["counts"]
-
-    systemctl("stop", "matrix-synapse", PG)
-    old = dest / "postgres-data-pre-upgrade.tar"  # the way back
-    run("podman", "volume", "export", PG_VOLUME, "--output", str(old))
-    run("podman", "volume", "rm", PG_VOLUME)
-
-    new = dataclasses.replace(stack, postgres_major=new_major)
-    new.save(paths)
-    render_all(new, paths)
-    systemctl("daemon-reload")
-    systemctl("start", PG)  # fresh volume: initdb with the new major
-    for _ in range(60):
-        if run("podman", "exec", PG, "pg_isready", "-U", "synapse", check=False).returncode == 0:
-            break
-        time.sleep(1)
-    with (dest / "db.dump").open("rb") as f:
-        proc = subprocess.run(["podman", "exec", "-i", PG, "pg_restore", "-U", "synapse", "-d", "synapse",
-                               "--no-owner", "--exit-on-error"], stdin=f, capture_output=True)
-    if proc.returncode != 0 or row_counts(PG) != counts:
-        raise BackupError(
-            f"upgrade to {new_major} failed ({proc.stderr.decode().strip() or 'row counts differ'}).\n"
-            f"Roll back: set postgres_major back to {stack.postgres_major} in {paths.stack_file}, run `just render`, "
-            f"`podman volume rm -f {PG_VOLUME} && podman volume create {PG_VOLUME} && "
-            f"podman volume import {PG_VOLUME} {old}`, then `just up`."
-        )
-    systemctl("start", "matrix-synapse", *EDGE)
+    systemctl("stop", *services(stack), check=False)
+    load_volume(BACKUP_VOLUME, backup_dir / "database.tar")
+    run("podman", "volume", "rm", "-f", DATA_VOLUME, check=False)
+    # Keys handed out since the backup must not be handed out twice (Tuwunel's backup guide).
+    restore_database(json.loads((backup_dir / "MANIFEST.json").read_text())["tuwunel"], stack.server_name,
+                     DATA_VOLUME, BACKUP_VOLUME, "users clear-one-time-keys")
+    run("podman", "unshare", "tar", "-xf", str(backup_dir / "media.tar"), "-C", volume_path(DATA_VOLUME))
+    if (backup_dir / "discord-import.tar").exists():
+        load_volume(IMPORT_VOLUME, backup_dir / "discord-import.tar")
+    systemctl("start", "--no-block", *services(stack))
 
 
 # ---- cli ---------------------------------------------------------------------------------
@@ -234,34 +212,29 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--keep", type=int, default=KEEP_DEFAULT)
     v = sub.add_parser("verify", help="prove a backup restores (default: the latest)")
     v.add_argument("path", nargs="?", type=Path)
-    r = sub.add_parser("restore", help="replace the live database and Synapse data with a backup")
+    r = sub.add_parser("restore", help="replace the live data with a backup")
     r.add_argument("path", nargs="?", type=Path)
     r.add_argument("--config", action="store_true", help="also restore stack.json (new machine)")
     r.add_argument("--yes", action="store_true")
-    u = sub.add_parser("upgrade-postgres", help="dump, recreate on a newer major, reload, verify")
-    u.add_argument("major", type=int)
     args = p.parse_args(argv)
 
     paths = Paths()
     try:
         if args.cmd == "backup":
             dest = backup(paths)
-            verify(paths, dest)
+            verify(dest)
             gone = prune(paths, args.keep)
             print(f"backup {dest} verified; pruned {len(gone)} old")
-        elif args.cmd == "verify":
-            target = args.path or latest(paths)
-            verify(paths, target)
+            return 0
+        target = args.path or latest(paths)
+        if args.cmd == "verify":
+            verify(target)
             print(f"{target} restores cleanly")
-        elif args.cmd == "restore":
-            target = args.path or latest(paths)
+        else:
             if not args.yes and input(f"Replace the live data with {target}? [y/N] ").lower() != "y":
                 return 1
             restore(paths, target, args.config)
             print("restored")
-        else:
-            upgrade_postgres(paths, args.major)
-            print(f"postgres now on {args.major}")
     except BackupError as e:
         print(e, file=sys.stderr)
         return 1

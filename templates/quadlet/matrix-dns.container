@@ -1,0 +1,24 @@
+[Unit]
+Description=Authoritative nameserver for ${server_name}
+Requires=matrix-egress.service
+After=matrix-egress.service
+
+[Container]
+ContainerName=matrix-dns
+Image=${dns_image}
+AutoUpdate=registry
+LogDriver=journald
+Network=matrix-dns.network
+# Bound to the outward addresses only: systemd-resolved already uses port 53 on loopback.
+${dns_ports}
+Exec=-conf /etc/coredns/Corefile
+Volume=${conf_dir}/Corefile:/etc/coredns/Corefile:ro,Z
+Volume=${conf_dir}/zone.db:/etc/coredns/zone.db:ro,Z
+ReadOnly=true
+NoNewPrivileges=true
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

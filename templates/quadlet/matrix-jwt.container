@@ -8,9 +8,9 @@ ContainerName=matrix-jwt
 Image=${jwt_image}
 AutoUpdate=registry
 # SSRF containment: this service fetches URLs derived from client-supplied server names
-# (federation discovery), so it lives on its own network. It cannot reach Synapse, Postgres
-# or LiveKit directly; Caddy answers for our own hostnames (see matrix-caddy.container).
-# Synapse joins this network only to proxy /rtc/livekit requests to it.
+# (federation discovery), so it lives on its own network. It cannot reach Tuwunel or
+# LiveKit directly; Caddy answers for our own hostnames (see matrix-caddy.container).
+# Tuwunel joins this network only to proxy /rtc/livekit requests to it.
 LogDriver=journald
 Network=matrix-jwt.network
 EnvironmentFile=${conf_dir}/jwt.env

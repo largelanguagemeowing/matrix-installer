@@ -1,0 +1,11 @@
+# Answers for our own domain and nothing else, so it can't be abused as an open resolver.
+${server_name}:53 {
+	file /etc/coredns/zone.db
+	# Everything in the zone is public, so anyone may copy it. Hurricane Electric's mirror is told of changes.
+	transfer {
+		to *
+		to 216.218.133.2
+	}
+	any
+	errors
+}

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from .services import CONTAINERS
+from .services import containers
 from .config import BOT_USER, Paths, Stack
 from .render import IMAGES
 
@@ -133,7 +133,7 @@ def format_health(problems: list[str]) -> str:
 
 def health_problems(stack: Stack, paths: Paths) -> list[str]:
     problems = []
-    for name in CONTAINERS:
+    for name in containers(stack):
         out = subprocess.run(
             ["podman", "inspect", "-f", "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}", name],
             capture_output=True, text=True,
@@ -164,7 +164,7 @@ def run_health(stack: Stack, paths: Paths, print_only: bool) -> int:
     try:
         send_dm(stack, paths, format_health(problems))
     except (urllib.error.URLError, OSError) as e:
-        # Synapse itself is down so the DM can't go out; leave state alone and retry next tick.
+        # Tuwunel itself is down so the DM can't go out; leave state alone and retry next tick.
         print(f"could not deliver alert ({e}); problems: {problems}", file=sys.stderr)
         return 1
     state.write_text(current)
@@ -259,7 +259,7 @@ class MatrixBot:
 
 def send_dm(stack: Stack, paths: Paths, text: str) -> None:
     room_file = paths.state_dir / "dm_room"
-    # via Caddy: Synapse has no host-side port, and this is the path real clients use
+    # via Caddy: Tuwunel has no host-side port, and this is the path real clients use
     with MatrixBot(f"https://{stack.matrix_host}", BOT_USER, stack.secrets.bot_password) as bot:
         room = room_file.read_text().strip() if room_file.exists() else ""
         if room:

@@ -1,0 +1,22 @@
+[Unit]
+Description=Discord import and roles
+Requires=matrix-egress.service
+After=matrix-egress.service matrix-tuwunel.service
+
+[Container]
+ContainerName=matrix-migrate
+Image=matrix-migrate.build
+LogDriver=journald
+Network=matrix.network
+EnvironmentFile=${conf_dir}/migrate.env
+Volume=matrix-migrate-data:/data
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+
+[Service]
+Restart=always
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=default.target

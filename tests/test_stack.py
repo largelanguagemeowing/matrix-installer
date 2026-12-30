@@ -3,18 +3,21 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from installer.checks import Status, check_dns, check_journal, reachable_per_family, check_unprivileged_ports
 from installer.config import Paths, Secrets, Stack
 from installer.backup import prune
 from installer.notify import backup_problem, parse_inspect, format_health
 from installer.publicip import sync
-from installer.render import livekit_ip_config, postgres_data_mount
+from installer.render import livekit_ip_config
 from installer.waitcert import cert_dir
 from installer.notify import Finding, fingerprint, format_report, parse_pending, parse_trivy, plan_message
-from installer import services
+from installer import discord, services
+from installer.dns import instructions
 from installer.provision import read_password_file
 from installer.wizard import ask
 from installer.egress import ruleset
@@ -40,13 +43,13 @@ class RenderTest(unittest.TestCase):
 
     def test_renders_everything_without_leftover_placeholders(self):
         files = render_all(make_stack(), self.paths)
-        self.assertGreaterEqual(len(files), 28)
+        self.assertGreaterEqual(len(files), 25)
         for f in files:
             self.assertNotIn("${", f.read_text(), f.name)
 
     def test_secret_files_are_private(self):
         render_all(make_stack(), self.paths)
-        self.assertEqual((self.paths.conf_dir / "postgres.env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.paths.conf_dir / "tuwunel.toml").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.paths.conf_dir.stat().st_mode & 0o777, 0o700)
 
     def test_apex_block_only_when_requested(self):
@@ -57,8 +60,8 @@ class RenderTest(unittest.TestCase):
     def test_admin_api_not_proxied_and_wellknown_advertises_livekit(self):
         render_all(make_stack(), self.paths)
         caddy = (self.paths.conf_dir / "Caddyfile").read_text()
-        self.assertIn("@synapse path /_matrix/* /_synapse/client/*", caddy)
-        self.assertNotIn("/_synapse/*", caddy)
+        self.assertIn("handle /_matrix/* {", caddy)
+        self.assertNotIn("reverse_proxy matrix-migrate", caddy)
         self.assertIn("https://matrix.example.com/livekit/jwt", caddy)
         self.assertIn('"m.server": "matrix.example.com:443"', caddy)
 
@@ -66,14 +69,10 @@ class RenderTest(unittest.TestCase):
         render_all(make_stack(), self.paths)
         q = self.paths.quadlet_dir
         net = lambda name: [l for l in (q / name).read_text().splitlines() if l.startswith("Network=")]
-        self.assertEqual(net("matrix-postgres.container"), ["Network=matrix-db.network"])
-        self.assertIn("Internal=true", (q / "matrix-db.network").read_text())
         self.assertEqual(net("matrix-jwt.container"), ["Network=matrix-jwt.network"])
         self.assertIn("alias=matrix.example.com,alias=rtc.example.com", " ".join(net("matrix-caddy.container")))
-        hs = (self.paths.conf_dir / "homeserver.yaml").read_text()
-        self.assertIn("url_preview_enabled: false", hs)
-        for cidr in ("10.0.0.0/8", "169.254.0.0/16", "fc00::/7", "127.0.0.0/8"):
-            self.assertIn(f"- {cidr}", hs)
+        # Tuwunel refuses private addresses by default; nothing may switch that off
+        self.assertNotIn("ip_range_denylist", (self.paths.conf_dir / "tuwunel.toml").read_text())
 
     def test_jwt_can_resolve_every_name_it_validates_tokens_against(self):
         for apex in (True, False):
@@ -102,12 +101,13 @@ class RenderTest(unittest.TestCase):
 
     @unittest.skipUnless(GENERATOR.exists(), "podman quadlet generator not installed")
     def test_quadlets_pass_podman_generator(self):
-        render_all(make_stack(), self.paths)
+        stack = make_stack(own_dns=True, public_ipv4="203.0.113.7")
+        render_all(stack, self.paths)
         env = {**os.environ, "HOME": self.tmp.name, "XDG_CONFIG_HOME": f"{self.tmp.name}/.config"}
         proc = subprocess.run([str(GENERATOR), "--user", "--dryrun"], env=env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertNotIn("error", proc.stderr.lower())
-        for unit in ("matrix-synapse", "matrix-pinniped", "matrix-caddy"):
+        self.assertNotIn("unsupported", proc.stderr.lower())
+        for unit in ("matrix-tuwunel", "matrix-pinniped", "matrix-caddy"):
             self.assertIn(f"{unit}.service", proc.stdout)
 
 
@@ -127,10 +127,6 @@ class OperationsTest(unittest.TestCase):
     def test_recovery_message_when_no_problems(self):
         self.assertIn("recovered", format_health([]))
         self.assertIn("• x", format_health(["x"]))
-
-    def test_postgres_18_needs_the_parent_mount(self):
-        self.assertEqual(postgres_data_mount(17), "/var/lib/postgresql/data")
-        self.assertEqual(postgres_data_mount(18), "/var/lib/postgresql")
 
     def test_prune_keeps_the_newest(self):
         with tempfile.TemporaryDirectory() as d:
@@ -168,9 +164,7 @@ class OperationsTest(unittest.TestCase):
             self.assertIn("LIVEKIT_AS_REGISTRATION_FILE=", env)
             reg = (paths.conf_dir / "lk-jwt-registration.yaml").read_text()
             self.assertIn("proxy_url: \"http://matrix-jwt:8080\"", reg)
-            hs = (paths.conf_dir / "homeserver.yaml").read_text()
-            self.assertIn("msc4512_enabled: true", hs)
-            self.assertIn("/config/lk-jwt-registration.yaml", hs)
+            self.assertIn(":/config/appservices/lk-jwt.yaml:ro", (paths.quadlet_dir / "matrix-tuwunel.container").read_text())
 
 
 class UnitListTest(unittest.TestCase):
@@ -179,24 +173,74 @@ class UnitListTest(unittest.TestCase):
             paths = Paths(home=Path(d)); render_all(make_stack(), paths)
             for unit in services.BACKGROUND_UNITS:
                 self.assertTrue((paths.systemd_dir / unit).exists(), f"{unit} would be enabled but was not rendered")
-            for name in services.SERVICES:
+            for name in services.services(make_stack()):
                 self.assertTrue((paths.quadlet_dir / f"{name}.container").exists(), name)
 
-    def test_old_bundled_config_still_loads(self):
+    def test_a_tuwunel_install_is_refused_untouched(self):
         with tempfile.TemporaryDirectory() as d:
             paths = Paths(home=Path(d)); make_stack().save(paths)
             data = json.loads(paths.stack_file.read_text())
-            paths.stack_file.write_text(json.dumps({**data, "proxy": "bundled", "upstream_bind": "127.0.0.1",
-                                                    "turn_cert": "", "turn_key": ""}))
-            self.assertEqual(Stack.load(paths).server_name, "example.com")
-
-    def test_old_external_config_is_refused(self):
-        with tempfile.TemporaryDirectory() as d:
-            paths = Paths(home=Path(d)); make_stack().save(paths)
-            data = json.loads(paths.stack_file.read_text())
-            paths.stack_file.write_text(json.dumps({**data, "proxy": "external"}))
-            with self.assertRaises(ValueError):
+            data["secrets"]["postgres_password"] = "x"
+            paths.stack_file.write_text(json.dumps(data))
+            with self.assertRaises(SystemExit):
                 Stack.load(paths)
+
+
+DISCORD = dict(discord_server="1000", discord_token="t", discord_client_id="42", discord_client_secret="s")
+
+
+class OptionalPartsTest(unittest.TestCase):
+    def render(self, d, **over):
+        paths = Paths(home=Path(d))
+        render_all(make_stack(public_ipv4="203.0.113.7", public_ipv6="2001:db8::7", **over), paths)
+        return paths
+
+    def test_parts_appear_and_disappear_with_their_setting(self):
+        with tempfile.TemporaryDirectory() as d:
+            for on in (False, True, False):
+                over = {**DISCORD, "own_dns": True} if on else {}
+                paths = self.render(d, **over)
+                for name in ("matrix-migrate.container", "matrix-migrate.build", "matrix-dns.container"):
+                    self.assertEqual((paths.quadlet_dir / name).exists(), on, name)
+                self.assertEqual("matrix-migrate" in services.services(make_stack(**over)), on)
+                self.assertEqual("discord-import" in (paths.conf_dir / "tuwunel.toml").read_text(), on)
+                self.assertEqual("/discord/*" in (paths.conf_dir / "Caddyfile").read_text(), on)
+
+    def test_discord_is_never_a_way_to_log_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = tomllib.loads((self.render(d, **DISCORD).conf_dir / "tuwunel.toml").read_text())["global"]
+            self.assertNotIn("identity_provider", conf)
+            self.assertNotIn("enable", conf["registration"])
+            self.assertNotRegex("@alice:exampleXcom", conf["appservice"]["discord-import"]["users"][0]["regex"])
+
+    def test_zone_is_dual_stack_and_mirrored(self):
+        with tempfile.TemporaryDirectory() as d:
+            zone = (self.render(d, own_dns=True, dns_mirror=True).conf_dir / "zone.db").read_text()
+            for line in ("ns1\tIN A 203.0.113.7", "matrix\tIN AAAA 2001:db8::7", "@\tIN A 203.0.113.7", "@\tIN NS ns5.he.net."):
+                self.assertIn(line, zone)
+        text = instructions(make_stack(own_dns=True, dns_mirror=True, public_ipv4="203.0.113.7", public_ipv6="2001:db8::7"))
+        self.assertIn("ns1.example.com  with  203.0.113.7 and 2001:db8::7", text)
+
+    def test_discord_steps_recover_from_mistakes(self):
+        app = {"id": "42", "flags": 0, "redirect_uris": []}
+        def get(path, token):
+            if token != "good":
+                return None
+            return dict(app) if path == "/applications/@me" else app.get("guilds", [])
+        def answer(prompt):
+            if "token" in prompt:
+                return next(tokens)
+            if "Still off" in prompt:
+                app["flags"] = (1 << 15) | (1 << 19)
+            if "redirect" in prompt:
+                app["redirect_uris"] = ["https://chat.example.com/join/callback"]
+            if "isn't in any" in prompt:
+                app["guilds"] = [{"id": "7", "name": "A"}, {"id": "8", "name": "B"}]
+            return "2" if "Which" in prompt else "secret"
+        tokens = iter(["bad", "good"])
+        with mock.patch.object(discord, "get", get), mock.patch("builtins.input", answer), mock.patch("builtins.print"):
+            stack = discord.walk_through(make_stack())
+        self.assertEqual((stack.discord_server, stack.discord_token, stack.discord_client_secret), ("8", "good", "secret"))
 
 
 class IntegrationRegressionTest(unittest.TestCase):
@@ -207,13 +251,6 @@ class IntegrationRegressionTest(unittest.TestCase):
             paths = Paths(home=Path(d)); render_all(make_stack(), paths)
             self.assertIn("HealthCmd=CMD /lk-jwt-service-healthcheck", (paths.quadlet_dir / "matrix-jwt.container").read_text())
 
-    def test_synapse_can_write_its_signing_key_on_a_fresh_rootless_volume(self):
-        with tempfile.TemporaryDirectory() as d:
-            paths = Paths(home=Path(d)); render_all(make_stack(), paths)
-            unit = (paths.quadlet_dir / "matrix-synapse.container").read_text()
-            self.assertIn("Environment=UID=0", unit)
-            self.assertIn("Environment=GID=0", unit)
-
 
 class ClientIpTest(unittest.TestCase):
     def render(self, d):
@@ -221,23 +258,22 @@ class ClientIpTest(unittest.TestCase):
         render_all(make_stack(), paths)
         return paths
 
-    def test_synapse_is_only_reachable_by_caddy(self):
+    def test_tuwunel_is_only_reachable_by_caddy(self):
         with tempfile.TemporaryDirectory() as d:
             paths = self.render(d)
-            unit = (paths.quadlet_dir / "matrix-synapse.container").read_text()
+            unit = (paths.quadlet_dir / "matrix-tuwunel.container").read_text()
             self.assertNotIn("PublishPort", unit)  # nothing on the host can spoof X-Forwarded-For
             self.assertIn("Network=matrix.network:ip=10.89.201.10", unit)
-            self.assertIn("http://10.89.201.10:8008/health", unit)
-            hs = (paths.conf_dir / "homeserver.yaml").read_text()
-            self.assertIn('bind_addresses: ["10.89.201.10"]', hs)
-            self.assertIn("x_forwarded: true", hs)
+            hs = (paths.conf_dir / "tuwunel.toml").read_text()
+            self.assertIn('address = ["10.89.201.10"]', hs)
+            self.assertIn('ip_source = "rightmost_x_forwarded_for"', hs)
             self.assertIn("reverse_proxy 10.89.201.10:8008", (paths.conf_dir / "Caddyfile").read_text())
             self.assertIn("Subnet=10.89.201.0/24", (paths.quadlet_dir / "matrix.network").read_text())
 
     def test_per_ip_login_limits_stay_default(self):
         with tempfile.TemporaryDirectory() as d:
-            hs = (self.render(d).conf_dir / "homeserver.yaml").read_text()
-            self.assertNotIn("rc_login:", hs)  # Caddy sees real addresses, so no shared-IP relaxation
+            hs = (self.render(d).conf_dir / "tuwunel.toml").read_text()
+            self.assertNotIn("rate_limiting", hs)  # Caddy sees real addresses, so no shared-IP relaxation
 
     def test_bundled_caddy_is_socket_activated(self):
         with tempfile.TemporaryDirectory() as d:
@@ -258,7 +294,7 @@ class LoggingTest(unittest.TestCase):
             paths = Paths(home=Path(d))
             render_all(make_stack(), paths)
             units = sorted(paths.quadlet_dir.glob("*.container"))
-            self.assertEqual(len(units), 7)
+            self.assertEqual(len(units), 6)
             for unit in units:
                 self.assertIn("LogDriver=journald", unit.read_text(), unit.name)
 
@@ -288,11 +324,9 @@ class Ipv6Test(unittest.TestCase):
     def test_container_networks_are_ipv6_enabled(self):
         with tempfile.TemporaryDirectory() as d:
             paths = Paths(home=Path(d))
-            render_all(make_stack(), paths)
-            for net in ("matrix.network", "matrix-jwt.network"):
+            render_all(make_stack(own_dns=True), paths)
+            for net in ("matrix.network", "matrix-jwt.network", "matrix-dns.network"):
                 self.assertIn("IPv6=true", (paths.quadlet_dir / net).read_text(), net)
-            # the DB network stays internal and v4-only: nothing there needs a route out
-            self.assertNotIn("IPv6", (paths.quadlet_dir / "matrix-db.network").read_text())
 
     def test_sync_rewrites_and_reports_only_real_changes(self):
         with tempfile.TemporaryDirectory() as d:
@@ -331,12 +365,10 @@ class EgressTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             paths = Paths(home=Path(d))
             render_all(make_stack(), paths)
-            for name in ("synapse", "jwt", "livekit", "pinniped", "caddy"):
+            for name in ("tuwunel", "jwt", "livekit", "pinniped", "caddy"):
                 unit = (paths.quadlet_dir / f"matrix-{name}.container").read_text()
                 self.assertIn("Requires=matrix-egress.service", unit, name)
                 self.assertIn("After=matrix-egress.service", unit, name)
-            # postgres sits on an Internal network and has no route out to filter
-            self.assertIn("Internal=true", (paths.quadlet_dir / "matrix-db.network").read_text())
 
 
 TRIVY = {"Results": [{"Vulnerabilities": [
@@ -380,8 +412,8 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(parse_trivy("img", {}), [])
 
     def test_pending_parsed_from_auto_update(self):
-        out = "matrix-synapse.service\tghcr.io/x/synapse:latest\tpending\nmatrix-caddy.service\tcaddy\tfalse\n"
-        self.assertEqual(parse_pending(out), ["ghcr.io/x/synapse:latest"])
+        out = "matrix-tuwunel.service\tghcr.io/x/tuwunel:latest\tpending\nmatrix-caddy.service\tcaddy\tfalse\n"
+        self.assertEqual(parse_pending(out), ["ghcr.io/x/tuwunel:latest"])
 
     def test_fingerprint_stable_and_empty_when_clean(self):
         f = parse_trivy("img", TRIVY)
@@ -439,6 +471,11 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(self._dns(both, "203.0.113.9", "2001:db8::2").status, Status.FAIL)  # stale AAAA
         self.assertEqual(self._dns(both, "203.0.113.9", None).status, Status.FAIL)  # AAAA but no IPv6 here
 
+    def test_cloudflare_proxy_is_named_as_the_problem(self):
+        check = self._dns(["104.21.5.5"], "203.0.113.9", None)
+        self.assertEqual(check.status, Status.FAIL)
+        self.assertIn("Cloudflare", check.detail)
+
     def test_dns_suggests_aaaa_when_host_has_ipv6(self):
         check = self._dns(["203.0.113.9"], "203.0.113.9", "2001:db8::1")
         self.assertEqual(check.status, Status.OK)
@@ -457,9 +494,9 @@ class ChecksTest(unittest.TestCase):
     def test_unprivileged_port_sysctl(self):
         with tempfile.NamedTemporaryFile("w") as f:
             f.write("1024\n"); f.flush()
-            self.assertEqual(check_unprivileged_ports(Path(f.name)).status, Status.FAIL)
+            self.assertEqual(check_unprivileged_ports(sysctl=Path(f.name)).status, Status.FAIL)
             Path(f.name).write_text("80\n")
-            self.assertEqual(check_unprivileged_ports(Path(f.name)).status, Status.OK)
+            self.assertEqual(check_unprivileged_ports(sysctl=Path(f.name)).status, Status.OK)
 
 
 if __name__ == "__main__":

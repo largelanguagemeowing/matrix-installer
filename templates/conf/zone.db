@@ -1,0 +1,5 @@
+; Generated from the installer's saved answers.
+$$ORIGIN ${server_name}.
+$$TTL 300
+@	IN SOA ns1 hostmaster ${dns_serial} 3600 600 1209600 300
+${dns_records}

@@ -53,45 +53,50 @@ class Paths:
 
 @dataclass(frozen=True)
 class Secrets:
-    postgres_password: str
     registration_secret: str
-    macaroon_secret: str
-    form_secret: str
     livekit_key: str
     livekit_secret: str
     bot_password: str
     as_token: str  # lk-jwt-service application service
     hs_token: str
+    discord_as_token: str  # Discord import application service
+    discord_hs_token: str
+    dashboard_password: str
 
     @classmethod
     def generate(cls) -> Secrets:
         token = lambda: secrets.token_urlsafe(32)  # noqa: E731
         return cls(
-            postgres_password=token(),
             registration_secret=token(),
-            macaroon_secret=token(),
-            form_secret=token(),
             livekit_key="API" + secrets.token_hex(6),
             livekit_secret=token(),
             bot_password=token(),
             as_token=token(),
             hs_token=token(),
+            discord_as_token=token(),
+            discord_hs_token=token(),
+            dashboard_password=secrets.token_urlsafe(18),
         )
 
 
 @dataclass(frozen=True)
 class Stack:
     server_name: str  # the domain in user IDs: @alice:server_name
-    matrix_host: str  # where Synapse (and the JWT service) is served
+    matrix_host: str  # where Tuwunel (and the JWT service) is served
     chat_host: str  # where Pinniped is served
     rtc_host: str  # where LiveKit signalling is served
     acme_email: str
     admin_user: str
     serve_apex_wellknown: bool  # Caddy answers /.well-known on server_name itself
     secrets: Secrets
-    postgres_major: int = 17  # bump only through `just postgres-upgrade`
     public_ipv4: str = ""  # advertised to call clients as LiveKit's media addresses
     public_ipv6: str = ""
+    own_dns: bool = False  # run the domain's nameserver here
+    dns_mirror: bool = False  # ...with Hurricane Electric's free secondaries copying it
+    discord_server: str = ""  # numeric ID; empty = no Discord import
+    discord_token: str = ""  # the bot's
+    discord_client_id: str = ""
+    discord_client_secret: str = ""
 
     @property
     def bot_mxid(self) -> str:
@@ -100,6 +105,19 @@ class Stack:
     @property
     def admin_mxid(self) -> str:
         return f"@{self.admin_user}:{self.server_name}"
+
+    @property
+    def discord_redirect(self) -> str:
+        """Where Discord sends people back to while they create their account."""
+        return f"{self.join_url}callback"
+
+    @property
+    def join_url(self) -> str:
+        return f"https://{self.chat_host}/join/"
+
+    @property
+    def dashboard_url(self) -> str:
+        return f"https://{self.matrix_host}/discord/"
 
     @property
     def hosts(self) -> tuple[str, ...]:
@@ -118,9 +136,10 @@ class Stack:
     @classmethod
     def load(cls, paths: Paths) -> Stack:
         data = json.loads(paths.stack_file.read_text())
+        if "postgres_password" in data["secrets"]:
+            raise SystemExit(
+                f"{paths.stack_file} belongs to a Synapse install. Its accounts and messages can't be carried over to\n"
+                "Tuwunel by this installer, so nothing was changed. Keep using the old version for that server, or install\n"
+                "this one on a fresh machine or under a different user.")
         data["secrets"] = Secrets(**data["secrets"])
-        if data.pop("proxy", "bundled") != "bundled":
-            raise ValueError("stack.json uses the removed external-Caddy mode; rerun `just setup`")
-        for gone in ("upstream_bind", "turn_cert", "turn_key"):  # external-mode settings
-            data.pop(gone, None)
         return cls(**data)

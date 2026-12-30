@@ -1,0 +1,3 @@
+[Network]
+NetworkName=matrix-dns
+IPv6=true

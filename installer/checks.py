@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import ipaddress
 import json
 import platform
 import re
@@ -64,6 +65,22 @@ def public_ipv6() -> str | None:
     return _public_ip("https://api6.ipify.org")
 
 
+# https://www.cloudflare.com/ips-v4
+CLOUDFLARE = [ipaddress.ip_network(n) for n in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22")]
+
+
+def check_dual_stack(ip4: str | None, ip6: str | None) -> Check:
+    name = "reachable over IPv4 and IPv6"
+    if ip4 and ip6:
+        return Check(name, Status.OK, f"{ip4}, {ip6}")
+    if ip4:
+        return Check(name, Status.WARN, "no IPv6; most providers let you switch it on for free, then run `just setup` again")
+    return Check(name, Status.FAIL, "no public IPv4 found; many people could not connect")
+
+
 def check_dns(host: str, ip4: str | None, ip6: str | None) -> Check:
     """A must point here. AAAA, if present, must point here too: a stale AAAA silently breaks
     ACME and federation for every IPv6-capable peer, so it is a failure, not a warning."""
@@ -74,6 +91,9 @@ def check_dns(host: str, ip4: str | None, ip6: str | None) -> Check:
         return Check(name, Status.FAIL, "does not resolve; create an A (and optionally AAAA) record")
     v4 = sorted({i[4][0] for i in infos if i[0] == socket.AF_INET})
     v6 = sorted({i[4][0] for i in infos if i[0] == socket.AF_INET6})
+    if any(ipaddress.ip_address(a) in net for a in v4 for net in CLOUDFLARE):
+        return Check(name, Status.FAIL, "goes through Cloudflare, which would decrypt everything and break calls; "
+                                        'set this record to "DNS only" (grey cloud), or better, move the domain elsewhere')
     if ip4 is not None and ip4 not in v4:
         return Check(name, Status.FAIL, f"A record is {v4 or 'missing'}, this host's public IPv4 is {ip4}")
     if v6 and ip6 is None:
@@ -105,19 +125,19 @@ def check_port_free(port: int, proto: str = "tcp") -> Check:
     return Check(name, Status.OK)
 
 
-def check_unprivileged_ports(sysctl: Path = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")) -> Check:
-    name = "user systemd can bind 80/443"
+def check_unprivileged_ports(lowest: int = 80, sysctl: Path = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")) -> Check:
+    name = f"this user can open ports from {lowest}"
     try:
         start = int(sysctl.read_text())
     except (OSError, ValueError):
         return Check(name, Status.WARN, "could not read net.ipv4.ip_unprivileged_port_start")
-    if start <= 80:
+    if start <= lowest:
         return Check(name, Status.OK)
     return Check(
         name,
         Status.FAIL,
         f"ip_unprivileged_port_start={start}; run: "
-        "echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-unpriv-ports.conf "
+        f"echo 'net.ipv4.ip_unprivileged_port_start={lowest}' | sudo tee /etc/sysctl.d/99-unpriv-ports.conf "
         "&& sudo sysctl --system",
     )
 

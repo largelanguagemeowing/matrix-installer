@@ -1,0 +1,11 @@
+[Unit]
+Description=Build the Discord import service
+
+[Build]
+ImageTag=localhost/matrix-migrate:latest
+SetWorkingDirectory=${repo_dir}/migrate
+File=${repo_dir}/migrate/Containerfile
+
+[Service]
+# Compiling takes a few minutes the first time.
+TimeoutStartSec=3600

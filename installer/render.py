@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import time
 from pathlib import Path
 from string import Template
 
@@ -12,9 +14,9 @@ TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 REPO_DIR = TEMPLATES.parent
 
 # Single source of truth for every image in the stack (also used by the scanner).
-# The Postgres image is derived from Stack.postgres_major (a major upgrade needs a dump/restore).
 IMAGES = {
-    "synapse_image": "ghcr.io/element-hq/synapse:latest",
+    "tuwunel_image": "ghcr.io/matrix-construct/tuwunel:v2.1.0",  # pinned: read the release notes before raising it
+    "dns_image": "docker.io/coredns/coredns:latest",
     "caddy_image": "docker.io/library/caddy:2-alpine",
     "livekit_image": "docker.io/livekit/livekit-server:latest",
     "jwt_image": "ghcr.io/element-hq/lk-jwt-service:latest",
@@ -23,12 +25,12 @@ IMAGES = {
 }
 
 
-# Synapse listens only on this address of the `matrix` network, so the JWT service (which shares
+# Tuwunel listens only on this address of the `matrix` network, so the JWT service (which shares
 # a network with it for the application-service proxy) cannot reach its port, and nobody on the
 # host can either: that port accepts X-Forwarded-For from whoever connects, so only Caddy may.
 MATRIX_SUBNET = "10.89.201.0/24"
 MATRIX_GATEWAY = "10.89.201.1"
-SYNAPSE_IP = "10.89.201.10"
+TUWUNEL_IP = "10.89.201.10"
 
 
 def livekit_ip_config(stack: Stack) -> str:
@@ -40,13 +42,70 @@ def livekit_ip_config(stack: Stack) -> str:
     return "use_external_ip: false\n  node_ip: " + json.dumps(",".join(ips))
 
 
-def postgres_image(major: int) -> str:
-    return f"docker.io/library/postgres:{major}-alpine"
+def wanted(name: str, stack: Stack) -> bool:
+    """Files that belong to an optional part of the stack are only written when it is on."""
+    if name.startswith(("matrix-migrate.", "migrate.")):
+        return bool(stack.discord_server)
+    if name.startswith("matrix-dns.") or name in ("Corefile", "zone.db"):
+        return stack.own_dns
+    return True
 
 
-def postgres_data_mount(major: int) -> str:
-    """Postgres 18+ images keep a versioned directory under /var/lib/postgresql and refuse a mount on .../data."""
-    return "/var/lib/postgresql" if major >= 18 else "/var/lib/postgresql/data"
+def discord_config(stack: Stack) -> str:
+    """The import service's registration. It covers every account here, because imported people keep their
+    usernames, so its token is as powerful as the homeserver's own files."""
+    if not stack.discord_server:
+        return ""
+    s, q = stack.secrets, json.dumps  # JSON strings are valid TOML strings
+    return f"""
+[global.appservice.discord-import]
+url = "http://matrix-migrate:8080"
+as_token = {q(s.discord_as_token)}
+hs_token = {q(s.discord_hs_token)}
+sender_localpart = "discord-import"
+
+[[global.appservice.discord-import.users]]
+exclusive = false
+regex = {q("^@.*:" + stack.server_name.replace(".", "[.]") + "$")}
+"""
+
+
+def discord_route(stack: Stack, path: str) -> str:
+    return f"\thandle {path} {{\n\t\treverse_proxy matrix-migrate:8080\n\t}}\n" if stack.discord_server else ""
+
+
+def local_address(family: socket.AddressFamily, probe: str) -> str | None:
+    """This host's own address on the route to the internet (no packet is sent)."""
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.connect((probe, 53))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def dns_ports(stack: Stack) -> str:
+    addrs = []
+    if ip := local_address(socket.AF_INET, "192.0.2.1"):
+        addrs.append(ip)
+    if stack.public_ipv6 and (ip := local_address(socket.AF_INET6, "2001:db8::1")):
+        addrs.append(f"[{ip}]")
+    return "\n".join(f"PublishPort={a}:53:53/{proto}" for a in addrs for proto in ("udp", "tcp"))
+
+
+def nameservers(stack: Stack) -> list[str]:
+    """What the domain's registrar must be told: our own server, plus Hurricane Electric's free mirrors of it."""
+    mirrors = [f"ns{n}.he.net" for n in range(2, 6)] if stack.dns_mirror else []
+    return [f"ns1.{stack.server_name}", *mirrors]
+
+
+def dns_records(stack: Stack) -> str:
+    names = ["ns1", *(h.removesuffix(f".{stack.server_name}") for h in stack.hosts if h != stack.server_name)]
+    if stack.serve_apex_wellknown:
+        names.append("@")
+    lines = [f"{n}\tIN {kind} {ip}" for n in names
+             for kind, ip in (("A", stack.public_ipv4), ("AAAA", stack.public_ipv6)) if ip]
+    return "\n".join([f"@\tIN NS {ns}." for ns in nameservers(stack)] + lines)
 
 
 def client_wellknown(stack: Stack) -> dict:
@@ -92,8 +151,6 @@ def _apex_block(stack: Stack) -> str:
 def template_values(stack: Stack, paths: Paths) -> dict[str, str]:
     return {
         **IMAGES,
-        "postgres_image": postgres_image(stack.postgres_major),
-        "postgres_data_mount": postgres_data_mount(stack.postgres_major),
         **{k: str(v) for k, v in vars(stack.secrets).items()},
         "server_name": stack.server_name,
         "matrix_host": stack.matrix_host,
@@ -105,11 +162,23 @@ def template_values(stack: Stack, paths: Paths) -> dict[str, str]:
         "rtc_ip_config": livekit_ip_config(stack),
         "matrix_subnet": MATRIX_SUBNET,
         "matrix_gateway": MATRIX_GATEWAY,
-        "synapse_ip": SYNAPSE_IP,
+        "tuwunel_ip": TUWUNEL_IP,
         "repo_dir": str(REPO_DIR),
         "jwt_aliases": ",".join(f"alias={h}" for h in stack.hosts if h != stack.chat_host),
         "wellknown": _wellknown_handlers(stack),
         "apex_block": _apex_block(stack),
+        "admin_user": stack.admin_user,
+        "discord_server": stack.discord_server,
+        "discord_token": stack.discord_token,
+        "discord_config": discord_config(stack),
+        "discord_client_id": stack.discord_client_id,
+        "discord_client_secret": stack.discord_client_secret,
+        "discord_redirect": stack.discord_redirect,
+        "dashboard_route": discord_route(stack, "/discord/*"),
+        "join_route": discord_route(stack, "/join/*"),
+        "dns_ports": dns_ports(stack),
+        "dns_records": dns_records(stack),
+        "dns_serial": str(int(time.time())),
     }
 
 
@@ -119,6 +188,10 @@ def _destination(src: Path, paths: Paths) -> Path:
     return root / src.name
 
 
+def is_secret(dest: Path) -> bool:
+    return dest.suffix == ".env" or dest.name == "tuwunel.toml"
+
+
 def render_all(stack: Stack, paths: Paths) -> list[Path]:
     """Write every template; unresolved ${vars} raise KeyError rather than ship broken config."""
     values = template_values(stack, paths)
@@ -126,9 +199,12 @@ def render_all(stack: Stack, paths: Paths) -> list[Path]:
     written = []
     for src in sorted(p for p in TEMPLATES.rglob("*") if p.is_file()):
         dest = _destination(src, paths)
+        if not wanted(src.name, stack):
+            dest.unlink(missing_ok=True)
+            continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(Template(src.read_text()).substitute(values))
-        dest.chmod(0o600 if dest.suffix == ".env" else 0o644)
+        dest.chmod(0o600 if is_secret(dest) else 0o644)
         written.append(dest)
     paths.conf_dir.chmod(0o700)  # secrets live in here; keep other local users out
     return written

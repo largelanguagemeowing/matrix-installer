@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discord import</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d9dbe1, #353841); --dim: light-dark(#5d6270, #a0a5b3);
+          --go: light-dark(#17694a, #5fcf9f); --bad: light-dark(#ab2b2b, #ff9a9a); }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem;
+         background: light-dark(#fff, #17181c); color: light-dark(#1c1e24, #e9eaee); }
+  h1 { font-size: 1.5rem; margin: 0; } h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+  .dim { color: var(--dim); } #error { color: var(--bad); white-space: pre-wrap; }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; padding: .75rem 1rem; margin: 1rem 0; }
+  label { display: block; padding: .25rem 0; }
+  button { font: inherit; font-weight: 600; padding: .55rem 1.4rem; border-radius: 8px; cursor: pointer;
+           border: 1px solid var(--go); background: var(--go); color: light-dark(#fff, #10231b); }
+  button.plain { background: none; color: inherit; border-color: var(--line); }
+  table { width: 100%; border-collapse: collapse; } td { padding: .4rem .5rem .4rem 0; border-top: 1px solid var(--line); }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; } td:has(progress) { width: 30%; } progress { display: block; width: 100%; min-width: 4rem; accent-color: var(--go); }
+  select { font: inherit; padding: .3rem; max-width: 100%; } [hidden] { display: none; }
+  li { overflow-wrap: anywhere; }
+</style>
+<h1 id="server">Discord import</h1>
+<p id="step" role="status">Connecting…</p>
+<p id="error" role="alert"></p>
+
+<p><strong id="joined"></strong> <span id="names" class="dim"></span></p>
+
+<form id="start">
+  <fieldset>
+    <legend>People who haven't joined yet</legend>
+    <label><input type="radio" name="mode" value="ghosts" checked> Copy their messages too. The account is theirs when they join.</label>
+    <label><input type="radio" name="mode" value="skip"> Leave their messages out</label>
+    <label><input type="radio" name="mode" value="none"> Copy no history for anyone, only channels, roles and emojis</label>
+  </fieldset>
+  <button id="go">Bridge</button>
+</form>
+<button id="pause" class="plain" hidden>Pause</button>
+
+<section id="progress" hidden>
+  <h2>Channels</h2>
+  <p id="totals" class="dim"></p>
+  <table><tbody id="channels"></tbody></table>
+</section>
+
+<section id="roles" hidden>
+  <h2>Roles</h2>
+  <label>Member <select id="member"></select></label>
+  <div id="held"></div>
+  <button id="save" class="plain">Save roles</button> <span id="saved" class="dim" role="status"></span>
+</section>
+
+<section id="problems" hidden><h2>Not copied</h2><ul id="warnings"></ul></section>
+
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => Object.assign(document.createElement(tag), { textContent: text ?? "", className: cls ?? "" });
+const send = async (path, body = {}) => {
+  const r = await fetch(path, { method: "POST", headers: { "X-Dashboard": "1", "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error(await r.text() || r.statusText);
+};
+let rolesLoaded = false, roles = [], members = [];
+
+async function refresh() {
+  try {
+    const s = await (await fetch("status")).json();
+    const running = s.phase === "running";
+    $("server").textContent = s.server || "Discord import";
+    $("step").textContent = s.step;
+    $("error").textContent = s.error && s.error + "\nTrying again every 30 seconds.";
+    $("joined").textContent = `${s.joined.length} of ${s.members} members have created their account.`;
+    $("names").textContent = s.joined.slice(0, 30).join(", ");
+    $("start").hidden = running;
+    $("pause").hidden = !running;
+    $("go").textContent = { paused: "Continue", done: "Copy new messages" }[s.phase] || "Bridge";
+    $("progress").hidden = !s.channels.length;
+    $("totals").textContent = `${s.copied.toLocaleString()} messages copied since the last start, `
+      + `${s.left_out.toLocaleString()} left out, ${s.emojis} emojis.`;
+    $("channels").replaceChildren(...s.channels.map(c => {
+      const row = el("tr"), bar = el("td"), meter = el("progress");
+      meter.max = 100; meter.value = c.percent; meter.ariaLabel = `${c.name} progress`;
+      bar.append(meter);
+      row.append(el("td", "#" + c.name), bar, el("td", c.messages.toLocaleString(), "n"),
+                 el("td", c.state === "copying" ? c.reached.slice(0, 10) : c.state || "waiting", "dim"));
+      return row;
+    }));
+    $("problems").hidden = !s.warnings.length;
+    $("warnings").replaceChildren(...s.warnings.map(w => el("li", w)));
+    if (s.phase === "done" && !rolesLoaded) { rolesLoaded = true; await loadRoles(); }
+    if (running) rolesLoaded = false;
+  } catch (e) { $("error").textContent = "Can't reach the import service: " + e.message; }
+}
+
+async function loadRoles() {
+  ({ roles, members } = await (await fetch("roles")).json());
+  roles.sort((a, b) => b.position - a.position);
+  members.sort((a, b) => (a.name || a.user).localeCompare(b.name || b.user));
+  $("member").replaceChildren(...members.map((m, i) => Object.assign(el("option", m.name || m.user), { value: i })));
+  $("roles").hidden = !members.length;
+  showHeld();
+}
+function showHeld() {
+  const held = members[$("member").value]?.roles ?? [];
+  $("held").replaceChildren(...roles.map(r => {
+    const label = el("label"), box = Object.assign(el("input"), { type: "checkbox", value: r.id, checked: held.includes(r.id) });
+    label.append(box, " " + r.name);
+    return label;
+  }));
+}
+$("member").onchange = () => { $("saved").textContent = ""; showHeld(); };
+$("save").onclick = async () => {
+  const m = members[$("member").value];
+  const chosen = [...$("held").querySelectorAll(":checked")].map(b => b.value);
+  try { await send("roles", { user: m.user, roles: chosen }); m.roles = chosen; $("saved").textContent = "Saved. Rooms update in a few seconds."; }
+  catch (e) { $("saved").textContent = "Not saved: " + e.message; }
+};
+$("start").onsubmit = async e => {
+  e.preventDefault();
+  try { await send("bridge", { mode: new FormData(e.target).get("mode") }); } catch (err) { $("error").textContent = err.message; }
+  refresh();
+};
+$("pause").onclick = async () => { await send("pause"); refresh(); };
+refresh(); setInterval(refresh, 2000);
+</script>
+</html>
