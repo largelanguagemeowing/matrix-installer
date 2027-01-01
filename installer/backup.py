@@ -16,6 +16,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -153,10 +154,14 @@ def restore_command(*commands: str) -> list[str]:
 
 
 def restore_database(image: str, server_name: str, data: str, repository: str, *commands: str) -> None:
-    run("podman", "run", "--rm", "--network", "none", "--pids-limit", "16384",
-        "-e", f"TUWUNEL_SERVER_NAME={server_name}", "-e", "TUWUNEL_DATABASE_PATH=/var/lib/tuwunel",
-        "-e", "TUWUNEL_DATABASE__BACKUP__PATH=/backup",
-        "-v", f"{data}:/var/lib/tuwunel", "-v", f"{repository}:/backup", image, *restore_command(*commands))
+    # Without a network there is no /etc/resolv.conf, and Tuwunel doesn't start without one.
+    with tempfile.NamedTemporaryFile("w", prefix="matrix-resolv-") as resolv:
+        resolv.write("nameserver 127.0.0.1\n")
+        resolv.flush()
+        run("podman", "run", "--rm", "--network", "none", "--pids-limit", "16384",
+            "-e", f"TUWUNEL_SERVER_NAME={server_name}", "-e", "TUWUNEL_DATABASE_PATH=/var/lib/tuwunel",
+            "-e", "TUWUNEL_DATABASE__BACKUP__PATH=/backup", "-v", f"{resolv.name}:/etc/resolv.conf:ro,Z",
+            "-v", f"{data}:/var/lib/tuwunel", "-v", f"{repository}:/backup", image, *restore_command(*commands))
 
 
 def load_volume(name: str, tar: Path) -> None:
