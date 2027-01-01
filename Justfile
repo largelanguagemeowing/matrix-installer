@@ -126,7 +126,7 @@ egress-test:
     python3 -m installer.egress --counters | grep counter
 
 test:
-    python3 -m unittest discover -s tests -v
+    python3 -m unittest discover -s tests -t . -v
     cd dashboard && cargo test
 
 # For the project's maintainer: freeze the image versions, test, tag and publish. `just release v1.2.0 "What changed"`
