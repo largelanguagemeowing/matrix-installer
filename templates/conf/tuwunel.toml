@@ -21,6 +21,8 @@ livekit_url = "https://${matrix_host}/livekit/jwt"
 [global.registration]
 shared_secret = "${registration_secret}"
 grant_admin_to_first_user = false
+# Tuwunel puts a heart behind every new name by default.
+displayname_suffix = ""
 
 # `just backup` sends SIGUSR2 and waits for the result.
 [global.admin]

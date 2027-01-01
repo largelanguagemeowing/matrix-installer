@@ -222,6 +222,11 @@ class OptionalPartsTest(unittest.TestCase):
             self.assertTrue(added)
             self.assertEqual(Stack.load(paths).secrets.dashboard_password, added)
 
+    def test_new_users_dont_get_a_fucking_heart_in_their_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = tomllib.loads((self.render(d).conf_dir / "tuwunel.toml").read_text())["global"]
+            self.assertEqual(conf["registration"]["displayname_suffix"], "")
+
     def test_discord_is_never_a_way_to_log_in(self):
         with tempfile.TemporaryDirectory() as d:
             conf = tomllib.loads((self.render(d, **DISCORD).conf_dir / "tuwunel.toml").read_text())["global"]
